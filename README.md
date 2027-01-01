@@ -6,7 +6,7 @@ A retro CRT terminal with warm phosphor, written in Rust. It looks like an old m
 works like a current terminal: vim, tmux and htop, 24-bit colour, Chinese and Japanese text
 and input methods, and no redrawing while nothing changes.
 
-![KRT showing text in amber](assets/screenshot.png)
+![KRT showing text in amber](image/amber.png)
 
 ## Install
 
@@ -57,6 +57,21 @@ curvature = 0
 scanlines = 0.2
 ```
 
+### Colours
+
+Any `#rrggbb` works as phosphor. Some examples:
+
+| | | |
+|---|---|---|
+| ![](image/amber.png) `"amber"` | ![](image/green.png) `"green"` | ![](image/white.png) `"white"` |
+| ![](image/blue.png) `"#4db8ff"` | ![](image/red.png) `"#ff4433"` | ![](image/violet.png) `"#c58cff"` |
+
+With `mode = "color"` programs keep their colours and the phosphor is used for plain text:
+
+| | | |
+|---|---|---|
+| ![](image/color-amber.png) `"amber"` | ![](image/color-green.png) `"green"` | ![](image/color-white.png) `"white"` |
+
 Noise and flicker are off by default because they redraw the screen all the time.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.
@@ -69,6 +84,7 @@ Everything runs in a podman container:
 scripts/dev scripts/check           # format, lints, tests
 scripts/dev scripts/gui-smoke       # the real window under Wayland
 scripts/dev scripts/gui-smoke-x11   # and under X11
+scripts/dev scripts/images          # draw the pictures above again
 ```
 
 See [`PLAN.md`](PLAN.md) and [`DECISIONS.md`](DECISIONS.md).

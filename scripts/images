@@ -1,0 +1,19 @@
+#!/bin/sh
+# Draws the example pictures in image/. Usage: scripts/dev scripts/images
+set -eu
+cargo build --quiet --example screenshot
+draw() { # NAME MODE PHOSPHOR
+    printf '[window]\ncolumns = 64\nrows = 23\n[font]\nsize = 28\n[screen]\nmode = "%s"\nphosphor = "%s"\n' \
+        "$2" "$3" > /tmp/image.toml
+    "${CARGO_TARGET_DIR:-target}/debug/examples/screenshot" /tmp/image.toml < assets/demo.txt > /tmp/image.ppm
+    convert /tmp/image.ppm "image/$1.png"
+}
+draw amber mono amber
+draw green mono green
+draw white mono white
+draw blue mono '#4db8ff'
+draw red mono '#ff4433'
+draw violet mono '#c58cff'
+draw color-amber color amber
+draw color-green color green
+draw color-white color white
