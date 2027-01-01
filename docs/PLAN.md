@@ -24,11 +24,12 @@ Old glass, fast shell.
 - TOML configuration. Skippable power-on banner drawn by KRT, never sent through the PTY.
 - Development and checks run in podman. `flake.nix` packages the program for Nix.
 
-## Not in this version
+## Not in version 1
 
 Tabs, splits, Windows/macOS builds, ligatures and complex-script shaping, image
 protocols, plugins, a settings window, the kitty keyboard protocol, colour emoji
-(emoji are drawn in the text colour), SGR blink (drawn steady), audible bell.
+(emoji are drawn in the text colour), SGR blink (drawn steady), audible bell. Version 2 below has images and
+colour emoji.
 
 ## Acceptance examples (never change these)
 
@@ -68,12 +69,18 @@ One package: library `krt` plus a thin binary.
 | `font` | Font lookup, fallback, glyph rasterization | yes |
 | `render` | Scene (instances from a `Terminal`), atlas, GPU passes, WGSL | yes |
 | `clipboard` | Clipboard thread | yes |
+| `graphics` | Kitty images: commands, decoding, animation, where they are in the text | no |
+| `session` | A program and its terminal: budgets for output, end of the program | through `pty` |
+| `bar` | The line for searching and for the address of a link | no |
+| `banner`, `tube` | What is shown when the window opens and closes | no |
+| `watch` | Changes of the configuration file and the power supply | yes |
+| `open` | Starts `xdg-open` | yes |
 | `app` | winit event loop that connects everything | yes |
 
 ### Core types
 
 - `Size { cols, rows }`, at least 2x1 so wide characters fit, built by a clamping constructor.
-- `Color::{Default, Indexed(u8), Rgb(u8, u8, u8)}`; `Cell { c, fg, bg, flags, marks }`.
+- `Color::{Default, Indexed(u8), Rgb(u8, u8, u8)}`; `Cell { c, fg, bg, flags, extra }`.
   The cell after a wide character carries `WIDE_SPACER`.
 - `Row { cells, wrapped }`; `wrapped` drives reflow and copying.
 - `Level(f32)`: effect strength, always within `0..=1`.
@@ -84,7 +91,7 @@ One package: library `krt` plus a thin binary.
 - PTY reader thread → bounded channel → UI thread: parser → terminal → scene → GPU.
   One pending wakeup at a time. Each loop turn parses at most a fixed time budget, then
   handles input and drawing, so a flood of output cannot starve Ctrl+C.
-- UI thread → byte-capped pending queue → bounded channel → PTY writer thread. A paste
+- UI thread → byte-capped queue → PTY writer thread. A paste
   that does not fit is refused as a whole and logged; replies that do not fit are dropped.
 - A waiter thread reports child exit. Output is then drained until EOF or a short
   deadline, because a background process may keep the PTY open. On close the receiver is
@@ -109,7 +116,7 @@ stripped of ESC and other controls except tab and newline. The cursor never blin
 Textures are 8-bit sRGB (16-bit float for the afterglow), so blending and filtering happen in linear light.
 
 1. Text: backgrounds, glyphs, cursor, decorations.
-2. Persistence (if enabled): `max(text, previous * decay - floor)`, ping-pong textures.
+2. Persistence (if enabled): `max(text, previous * decay - floor)`, one texture changed by blending.
    The old image counts as lit until the moment it changes. The last frame of a fade
    clears the history, so nothing can stay behind.
 3. Glow (if enabled): downsample, horizontal blur, vertical blur.
@@ -180,6 +187,36 @@ reflow with the text. Images pass through the phosphor and the CRT effects like 
   (`CSI 14 t`, `CSI 16 t`, `TIOCGWINSZ`). Data inside the escape code only.
 - [x] 11. **Placements.** Display, cursor movement, scrolling, scrollback, erasing, reflow,
   deletion.
-- [ ] 12. **Drawing.** GPU textures, source rectangles, scaling, stacking order, phosphor.
-- [ ] 13. **Placeholders and feature queries**, for tmux and programs that redraw text.
-- [ ] 14. **Animation.**
+- [x] 12. **Drawing.** GPU textures, source rectangles, scaling, stacking order, phosphor.
+- [x] 13. **Placeholders and feature queries**, for tmux and programs that redraw text.
+- [x] 14. **Animation.**
+
+### Comfort
+
+- [x] 16. **Live configuration and battery.** Saving the file changes open windows; mistakes
+  keep the old settings. `power_saving = "battery"`.
+
+### Less work
+
+- [x] 17. **Drawing only what changed.** Rows of the picture that stay the same are not drawn
+  again, through all passes; the result is identical to drawing everything.
+
+### The machine
+
+- [x] 18. **Machines.** `machine` imitates a screen of the past by other defaults; `mask` adds the
+  stripes of a colour tube.
+- [x] 19. **Switching on and off.** The picture opens with the window and collapses when it
+  closes.
+
+### Finding things
+
+- [x] 20. **Search.** Ctrl+Shift+F looks through the screen and the history.
+- [x] 21. **Links.** Addresses in the text and links made by programs (OSC 8) open with Ctrl and
+  a click.
+- [x] 22. **Colour emoji**, or shades of the phosphor on a screen with one colour. Emoji made of
+  several characters, such as flags, are shown as their parts.
+
+### Releases
+
+- [x] 23. **Archives to download.** A tag `v*` makes a draft release with a program that runs on
+  distributions with glibc 2.36 or newer. Publishing it, AUR and nixpkgs are up to the user.

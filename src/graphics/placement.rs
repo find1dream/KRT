@@ -34,8 +34,12 @@ pub(super) struct Request {
     offset: (u32, u32),
     /// Columns and rows, zero to follow from the size of the image.
     extent: (u32, u32),
+    /// How it is scaled, see [`Sampling`].
+    sampling: Sampling,
     z: i32,
     pub keeps_cursor: bool,
+    /// Only describes how placeholders show the image.
+    pub is_virtual: bool,
     supported: bool,
 }
 
@@ -47,9 +51,15 @@ impl Request {
             source: [number(b'x')?, number(b'y')?, number(b'w')?, number(b'h')?],
             offset: (number(b'X')?, number(b'Y')?),
             extent: (number(b'c')?, number(b'r')?),
+            sampling: match number(b'k')? {
+                1 => Sampling::Separate,
+                2 => Sampling::Nearest,
+                _ => Sampling::Smooth,
+            },
             z: control.signed(b'z')?,
             keeps_cursor: number(b'C')? == 1,
-            supported: number(b'U')? == 0 && number(b'P')? == 0,
+            is_virtual: number(b'U')? == 1,
+            supported: number(b'U')? <= 1 && number(b'P')? == 0,
         })
     }
 
@@ -156,6 +166,49 @@ impl Placement {
         (self.left()..self.left() + self.cols as usize).contains(&col)
     }
 
+    /// The tiles `cols` of row `row` of the image, where the first one is at `at` in the view.
+    pub fn tiles<'a>(
+        &self,
+        image: &'a super::Image,
+        at: (usize, usize),
+        row: u32,
+        cols: Range<u32>,
+        cell: (u32, u32),
+    ) -> Picture<'a> {
+        let known = cell.0 > 0 && cell.1 > 0;
+        let (cell_w, cell_h) = if known { cell } else { self.created };
+        // As large as fits into the cells, and in their middle.
+        let space = [self.cols * cell_w, self.rows * cell_h].map(|value| value as f32);
+        let [_, _, w, h] = self.request.source.map(|value| value as f32);
+        let scale = (space[0] / w).min(space[1] / h);
+        let size = [w * scale, h * scale];
+        Picture {
+            image,
+            row: at.0 as isize - row as isize,
+            col: at.1 as isize - cols.start as isize,
+            cols: self.cols,
+            rows: self.rows,
+            kept: row..row + 1,
+            kept_cols: cols,
+            offset: [(space[0] - size[0]) / 2.0, (space[1] - size[1]) / 2.0],
+            size,
+            source: self.request.source,
+            sampling: self.request.sampling,
+            // Above the background of the placeholders.
+            z: -1,
+        }
+    }
+
+    /// Whether both are in the same pixels of the same cells and in the same order.
+    pub fn covers_the_same(&self, other: &Self) -> bool {
+        let place = |placement: &Self| (placement.line, placement.left(), placement.created);
+        let (offset, size) = self.pixels(self.created);
+        place(self) == place(other)
+            && self.kept == other.kept
+            && self.request.z == other.request.z
+            && (offset, size) == other.pixels(other.created)
+    }
+
     /// Moves it up between margins. Returns whether something is left.
     pub fn move_up(&mut self, count: u64, margin: u64) -> bool {
         let cut = count.saturating_sub(self.line - margin);
@@ -192,6 +245,49 @@ impl Placement {
         };
         let start = scaled(kept.start).min(self.rows - 1);
         self.kept = start..scaled(kept.end).max(start + 1);
+    }
+
+    /// What is displayed in a view that starts at line `first`.
+    pub fn picture<'a>(
+        &self,
+        image: &'a super::Image,
+        first: u64,
+        cell: (u32, u32),
+    ) -> Picture<'a> {
+        let row = self.line as i64 - first as i64;
+        let (offset, size) = self.pixels(cell);
+        Picture {
+            image,
+            row: row as isize - self.kept.start as isize,
+            col: self.left() as isize,
+            cols: self.cols,
+            rows: self.rows,
+            kept: self.kept.clone(),
+            kept_cols: 0..self.cols,
+            offset,
+            size,
+            source: self.request.source,
+            sampling: self.request.sampling,
+            z: self.request.z,
+        }
+    }
+
+    /// Distance from the corner of the first cell and size in pixels.
+    fn pixels(&self, cell: (u32, u32)) -> ([f32; 2], [f32; 2]) {
+        let known = cell.0 > 0 && cell.1 > 0;
+        let (cell_w, cell_h) = if known { cell } else { self.created };
+        let (cell_w, cell_h) = (cell_w as f32, cell_h as f32);
+        let wider = cell_w / self.created.0 as f32;
+        let higher = cell_h / self.created.1 as f32;
+        let [_, _, w, h] = self.request.source.map(|value| value as f32);
+        let size = match self.request.extent {
+            (0, 0) => [w * wider.min(higher), h * wider.min(higher)],
+            (cols, 0) => [cols as f32 * cell_w, cols as f32 * cell_w * h / w],
+            (0, rows) => [rows as f32 * cell_h * w / h, rows as f32 * cell_h],
+            (cols, rows) => [cols as f32 * cell_w, rows as f32 * cell_h],
+        };
+        let (x, y) = self.request.offset;
+        ([x as f32 * wider, y as f32 * higher], size)
     }
 
     /// After a change from `old_cols` columns and a move to `col`: an image that does not fit
@@ -246,17 +342,38 @@ fn extent(request: &Request, created: (u32, u32), cell: (u32, u32)) -> (u64, u64
     }
 }
 
+/// How the pixels of an image become those of the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    /// Blended, also with what is around the part that is shown.
+    Smooth,
+    /// Blended within the part that is shown.
+    Separate,
+    /// The nearest pixel.
+    Nearest,
+}
+
 /// A placement as it is displayed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Picture<'a> {
     pub image: &'a super::Image,
     /// Row of the top edge relative to the view, also if that row is not visible.
     pub row: isize,
-    pub col: usize,
+    /// Column of the left edge, in the same way.
+    pub col: isize,
     pub cols: u32,
     pub rows: u32,
     /// Rows of the picture that may be drawn.
     pub kept: Range<u32>,
+    /// The same for columns.
+    pub kept_cols: Range<u32>,
+    /// Distance of the image from the corner of the first cell, in pixels.
+    pub offset: [f32; 2],
+    /// Width and height on the screen, in pixels.
+    pub size: [f32; 2],
+    /// The part that is shown: left, top, width and height in pixels of the image.
+    pub source: [u32; 4],
+    pub sampling: Sampling,
     /// Drawn above pictures with a smaller number, and below the text if negative.
     pub z: i32,
 }

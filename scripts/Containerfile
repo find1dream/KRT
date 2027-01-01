@@ -17,5 +17,9 @@ RUN rustup component add rustfmt clippy
 RUN cargo install --locked cargo-audit cargo-machete cargo-mutants \
     && rm -rf /usr/local/cargo/registry
 
+# Apart from the packages above, so that adding it does not build everything again.
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV CARGO_TARGET_DIR=/target
 WORKDIR /work

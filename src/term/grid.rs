@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::Size;
 use super::cell::{Cell, Color, Flags, Row};
+use crate::graphics::placeholder;
 
 /// Where the next character goes. Unlike a [`Point`] this can be behind the last column,
 /// when the line is full but not wrapped yet.
@@ -92,6 +93,11 @@ impl Grid {
     /// Number of the oldest line there is.
     pub fn first_line(&self) -> u64 {
         self.evicted
+    }
+
+    /// Number of the newest line, at the bottom of the screen.
+    pub fn last_line(&self) -> u64 {
+        self.line_number(self.screen.len() - 1)
     }
 
     /// Number of every line with text, in order.
@@ -226,6 +232,7 @@ impl Grid {
         let mut top_offset = None;
         let last = rows.len() - 1;
         for (index, mut row) in rows.into_iter().enumerate() {
+            placeholder::detach(&mut row.cells);
             if index == old_top {
                 top_offset = Some(line.len());
             }

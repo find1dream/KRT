@@ -8,6 +8,8 @@ use crate::font::{Fonts, Glyph, GlyphKey, Lookup, Metrics};
 
 /// Width and height of the atlas texture.
 pub(super) const SIZE: u32 = 2048;
+/// Rows for coloured glyphs, which take much room: ordinary text has the rest for itself.
+const COLORED_END: u32 = SIZE / 4 * 3;
 
 /// A glyph in the atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +19,8 @@ pub(super) struct Placed {
     pub top: i32,
     pub width: u32,
     pub height: u32,
+    /// Followed by the other channels in the atlas.
+    pub colored: bool,
     /// Position in the atlas.
     pub x: u32,
     pub y: u32,
@@ -36,6 +40,8 @@ pub(super) struct Upload {
 struct Slot {
     /// Nothing if there is nothing to draw: blank, not delivered yet or no room.
     placed: Option<Placed>,
+    /// It did not fit.
+    refused: bool,
     /// Last frame that showed the character.
     used: u64,
 }
@@ -49,16 +55,20 @@ struct Shelves {
 }
 
 impl Shelves {
-    fn place(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
-        if width > SIZE || height > SIZE {
+    /// Uses only the rows before `end`.
+    fn place(&mut self, width: u32, height: u32, end: u32) -> Option<(u32, u32)> {
+        if width > SIZE || height > end {
             return None;
         }
         if self.x + width > SIZE {
+            if self.y + self.height + height > end {
+                return None;
+            }
             self.y += self.height;
             self.x = 0;
             self.height = 0;
         }
-        if self.y + height > SIZE {
+        if self.y + height > end {
             return None;
         }
         let at = (self.x, self.y);
@@ -76,7 +86,10 @@ pub struct Glyphs {
     uploads: Vec<Upload>,
     /// A glyph found no room since the atlas was emptied.
     overflowed: bool,
+    incomplete: bool,
     frame: u64,
+    /// How often the atlas was emptied.
+    emptied: u64,
 }
 
 impl Glyphs {
@@ -87,7 +100,9 @@ impl Glyphs {
             shelves: Shelves::default(),
             uploads: Vec::new(),
             overflowed: false,
+            incomplete: false,
             frame: 0,
+            emptied: 0,
         }
     }
 
@@ -110,9 +125,18 @@ impl Glyphs {
                 self.slots.remove(&key);
                 continue;
             };
+            let wanted = glyph.width > 0 && glyph.height > 0;
             let placed = self.place(glyph);
+            let refused = wanted && placed.is_none();
             let used = self.slots.get(&key).map_or(0, |slot| slot.used);
-            self.slots.insert(key, Slot { placed, used });
+            self.slots.insert(
+                key,
+                Slot {
+                    placed,
+                    refused,
+                    used,
+                },
+            );
         }
         any
     }
@@ -120,19 +144,38 @@ impl Glyphs {
     /// Call before looking up the glyphs of a picture.
     pub(super) fn begin_frame(&mut self) {
         self.frame += 1;
+        self.incomplete = false;
+    }
+
+    /// Whether something in this frame so far did not fit.
+    pub(super) fn is_incomplete(&self) -> bool {
+        self.incomplete
     }
 
     pub(super) fn get(&mut self, key: GlyphKey) -> Option<Placed> {
         if let Some(slot) = self.slots.get_mut(&key) {
             slot.used = self.frame;
+            self.incomplete |= slot.refused;
             return slot.placed;
         }
-        let placed = match self.fonts.glyph(key) {
-            Lookup::Ready(glyph) => self.place(glyph),
-            Lookup::Pending => None,
+        let (placed, refused) = match self.fonts.glyph(key) {
+            Lookup::Ready(glyph) => {
+                let wanted = glyph.width > 0 && glyph.height > 0;
+                let placed = self.place(glyph);
+                (placed, wanted && placed.is_none())
+            }
+            Lookup::Pending => (None, false),
         };
         let used = self.frame;
-        self.slots.insert(key, Slot { placed, used });
+        self.incomplete |= refused;
+        self.slots.insert(
+            key,
+            Slot {
+                placed,
+                refused,
+                used,
+            },
+        );
         placed
     }
 
@@ -141,14 +184,20 @@ impl Glyphs {
         if glyph.width == 0 || glyph.height == 0 {
             return None;
         }
-        let Some((x, y)) = self.shelves.place(glyph.width, glyph.height) else {
+        let width = if glyph.colored {
+            4 * glyph.width
+        } else {
+            glyph.width
+        };
+        let end = if glyph.colored { COLORED_END } else { SIZE };
+        let Some((x, y)) = self.shelves.place(width, glyph.height, end) else {
             self.overflowed = true;
             return None;
         };
         self.uploads.push(Upload {
             x,
             y,
-            width: glyph.width,
+            width,
             height: glyph.height,
             coverage: glyph.coverage,
         });
@@ -157,6 +206,7 @@ impl Glyphs {
             top: glyph.top,
             width: glyph.width,
             height: glyph.height,
+            colored: glyph.colored,
             x,
             y,
         })
@@ -190,6 +240,12 @@ impl Glyphs {
         self.shelves = Shelves::default();
         self.uploads.clear();
         self.overflowed = false;
+        self.emptied += 1;
+    }
+
+    /// Changes whenever the atlas is emptied: places in it mean something else then.
+    pub(super) fn generation(&self) -> u64 {
+        self.emptied
     }
 }
 
@@ -206,7 +262,7 @@ mod tests {
             let mut shelves = Shelves::default();
             let mut placed: Vec<(u32, u32, u32, u32)> = Vec::new();
             for (w, h) in sizes {
-                let Some((x, y)) = shelves.place(w, h) else { continue };
+                let Some((x, y)) = shelves.place(w, h, SIZE) else { continue };
                 prop_assert!(x + w <= SIZE && y + h <= SIZE);
                 for (ox, oy, ow, oh) in &placed {
                     let apart = x + w <= *ox || ox + ow <= x || y + h <= *oy || oy + oh <= y;
@@ -242,6 +298,25 @@ mod tests {
             let _ = ready.recv_timeout(std::time::Duration::from_secs(1));
             glyphs.receive();
         }
+    }
+
+    #[test]
+    fn coloured_glyphs_leave_room_for_text() {
+        let config = crate::config::FontConfig::default();
+        let mut glyphs = Glyphs::new(Fonts::new(&config, 20.0, || {}).unwrap());
+        let glyph = |colored: bool| Glyph {
+            left: 0,
+            top: 0,
+            width: 30,
+            height: 30,
+            colored,
+            coverage: vec![0; if colored { 3600 } else { 900 }],
+        };
+        let colored = (0..2000).filter(|_| glyphs.place(glyph(true)).is_some());
+        let colored = colored.count();
+        assert!((700..1000).contains(&colored), "{colored}");
+        let text = (0..3000).filter(|_| glyphs.place(glyph(false)).is_some());
+        assert!(text.count() > 1000);
     }
 
     #[test]
@@ -316,8 +391,8 @@ mod tests {
     #[test]
     fn full_atlas_refuses() {
         let mut shelves = Shelves::default();
-        assert_eq!(shelves.place(SIZE, SIZE), Some((0, 0)));
-        assert_eq!(shelves.place(1, 1), None);
-        assert_eq!(Shelves::default().place(SIZE + 1, 1), None);
+        assert_eq!(shelves.place(SIZE, SIZE, SIZE), Some((0, 0)));
+        assert_eq!(shelves.place(1, 1, SIZE), None);
+        assert_eq!(Shelves::default().place(SIZE + 1, 1, SIZE), None);
     }
 }

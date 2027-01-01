@@ -2,3 +2,4 @@
 /result
 /mutants.out*
 *.swp
+/dist

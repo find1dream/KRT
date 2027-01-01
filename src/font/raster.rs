@@ -65,14 +65,20 @@ pub(super) fn draw(
         return Glyph::default();
     };
     let placement = image.placement;
+    let (width, colored) = (placement.width as usize, image.content == Content::Color);
     let coverage = match image.content {
         Content::Mask => image.data,
-        Content::Color | Content::SubpixelMask => {
-            let (pixels, _) = image.data.as_chunks::<4>();
-            pixels.iter().map(color_coverage).collect()
+        Content::SubpixelMask => return Glyph::default(),
+        Content::Color => {
+            let mut pixels = image.data;
+            if let Source::ColorOutline(_) = image.source {
+                undo_coverage(&mut pixels);
+            }
+            separate(&pixels, width)
         }
     };
-    if coverage.len() != placement.width as usize * placement.height as usize {
+    let values = if colored { 4 } else { 1 };
+    if coverage.len() != values * width * placement.height as usize {
         return Glyph::default();
     }
     let advance = advance * shrink;
@@ -95,16 +101,32 @@ pub(super) fn draw(
         top: baseline - placement.top,
         width: placement.width,
         height: placement.height,
+        colored,
         coverage,
     }
 }
 
-/// Emoji are drawn in the text colour: bright parts glow more than dark ones.
-fn color_coverage(rgba: &[u8; 4]) -> u8 {
-    let [r, g, b, a] = rgba.map(u32::from);
-    let luma = (54 * r + 183 * g + 19 * b) / 256;
-    // At most 255 * 255 / 255.
-    (a * (64 + luma * 191 / 255) / 255) as u8
+/// Layered outlines come with colours that are darker where they cover a pixel only in part.
+fn undo_coverage(rgba: &mut [u8]) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    for [r, g, b, a] in pixels {
+        for channel in [r, g, b] {
+            // At most 255.
+            *channel = (u32::from(*channel) * 255 / u32::from((*a).max(1))).min(255) as u8;
+        }
+    }
+}
+
+/// Sorts the channels of each row: all red values first, and so on.
+fn separate(rgba: &[u8], width: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for row in rgba.chunks_exact(4 * width.max(1)) {
+        let (pixels, _) = row.as_chunks::<4>();
+        for channel in 0..4 {
+            out.extend(pixels.iter().map(|pixel| pixel[channel]));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -112,9 +134,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colour_becomes_coverage() {
-        assert_eq!(color_coverage(&[255, 255, 255, 255]), 255);
-        assert_eq!(color_coverage(&[255, 255, 255, 0]), 0);
-        assert_eq!(color_coverage(&[0, 0, 0, 255]), 64);
+    fn partly_covered_pixels_keep_their_colour() {
+        let mut pixels = [[100, 50, 0, 128], [0; 4], [9, 8, 7, 255]];
+        undo_coverage(pixels.as_flattened_mut());
+        assert_eq!(pixels, [[199, 99, 0, 128], [0; 4], [9, 8, 7, 255]]);
+    }
+
+    #[test]
+    fn channels_are_separated_by_row() {
+        let pixels = [
+            [1, 2, 3, 4],
+            [5, 6, 7, 8],
+            [9, 10, 11, 12],
+            [13, 14, 15, 16],
+        ];
+        let sorted = separate(pixels.as_flattened(), 2);
+        assert_eq!(
+            sorted,
+            [1, 5, 2, 6, 3, 7, 4, 8, 9, 13, 10, 14, 11, 15, 12, 16]
+        );
+        assert!(separate(&[], 0).is_empty());
     }
 }

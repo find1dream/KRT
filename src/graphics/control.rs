@@ -36,6 +36,17 @@ impl<'a> Control<'a> {
             .map(|(_, value)| *value)
     }
 
+    /// All keys with their values, each once.
+    pub fn pairs(&self) -> impl Iterator<Item = (u8, &'a str)> + '_ {
+        let pairs = self.pairs.iter().enumerate();
+        pairs
+            .filter(|(index, (key, _))| {
+                let later = &self.pairs[index + 1..];
+                later.iter().all(|(other, _)| other != key)
+            })
+            .map(|(_, pair)| *pair)
+    }
+
     /// Value of a key that takes a single character.
     pub fn letter(&self, key: u8) -> Result<Option<u8>, Malformed> {
         match self.value(key).map(str::as_bytes) {

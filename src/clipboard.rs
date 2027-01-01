@@ -40,12 +40,14 @@ impl Board {
 pub struct Clipboard {
     copies: SyncSender<(Board, String)>,
     /// Counted by the waiting threads, each of which holds a reference.
-    deliver: Arc<dyn Fn(String) + Send + Sync>,
+    deliver: Arc<dyn Fn(String, Option<u64>) + Send + Sync>,
 }
 
 impl Clipboard {
     /// `deliver` receives pasted text on another thread.
-    pub fn start(deliver: impl Fn(String) + Send + Sync + 'static) -> std::io::Result<Self> {
+    pub fn start(
+        deliver: impl Fn(String, Option<u64>) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         let (copies, receiver) = mpsc::sync_channel(QUEUE);
         thread::Builder::new()
             .name("copy".into())
@@ -62,8 +64,8 @@ impl Clipboard {
         }
     }
 
-    /// Asks for the contents, which arrive through `deliver`.
-    pub fn paste(&self, board: Board) {
+    /// Asks for the contents, which arrive through `deliver` together with `target`.
+    pub fn paste(&self, board: Board, target: Option<u64>) {
         if Arc::strong_count(&self.deliver) > MAX_PASTES {
             warn!("too many unanswered pastes");
             return;
@@ -74,7 +76,7 @@ impl Clipboard {
             let text = arboard::Clipboard::new()
                 .and_then(|mut clipboard| clipboard.get().clipboard(board.kind()).text());
             match text {
-                Ok(text) if asked.elapsed() < PASTE_TIMEOUT => deliver(text),
+                Ok(text) if asked.elapsed() < PASTE_TIMEOUT => deliver(text, target),
                 Ok(_) => debug!("the clipboard answered too late"),
                 Err(error) => debug!(%error, "cannot paste"),
             }

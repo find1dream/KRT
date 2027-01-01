@@ -1,18 +1,22 @@
 //! Off-screen drawing with a real (software) Vulkan driver.
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use krt::config::{Effects, FontConfig, ScreenConfig};
+use std::sync::mpsc;
+
+use krt::base64;
+use krt::config::{Effects, FontConfig, ScreenConfig, ScreenMode};
 use krt::font::Fonts;
 use krt::geometry::Layout;
 use krt::render::{Glyphs, Gpu, Image, Moment, Offscreen, Overlay, Renderer, Scene};
-use krt::term::{Size, Terminal};
-use krt::theme::Theme;
+use krt::term::{Point, Seek, Size, Span, Terminal};
+use krt::theme::{Theme, xterm_color};
 
 const FOCUSED: Overlay<'static> = Overlay {
     focused: true,
     preedit: "",
+    bar: "",
+    link: None,
 };
 
 struct Setup {
@@ -108,6 +112,8 @@ fn cursor_shapes_and_focus() {
         let overlay = Overlay {
             focused,
             preedit: "",
+            bar: "",
+            link: None,
         };
         let image = setup.draw(&setup.terminal(text), overlay);
         setup.light(&image, 0, 0, 1)
@@ -152,6 +158,8 @@ fn preedit_covers_the_cells_at_the_cursor() {
     let overlay = Overlay {
         focused: true,
         preedit: "ni",
+        bar: "",
+        link: None,
     };
     let with = setup.draw(&terminal, overlay);
     let without = setup.draw(&setup.terminal("abcdef\x1b[?25l"), FOCUSED);
@@ -171,6 +179,8 @@ fn preedit_is_visible_when_the_program_hides_the_cursor() {
     let overlay = Overlay {
         focused: true,
         preedit: "ni",
+        bar: "",
+        link: None,
     };
     let image = setup.draw(&terminal, overlay);
     assert!(setup.light(&image, 0, 0, 2) > 0);
@@ -183,10 +193,390 @@ fn hidden_text_is_not_drawn() {
     assert_eq!(setup.light(&image, 0, 0, 6), 0);
 }
 
+/// Colour mode, and a terminal that knows the size of its cells.
+fn with_images(setup: &mut Setup, mode: ScreenMode, text: &str) -> Image {
+    setup.theme = Theme::new(&ScreenConfig {
+        mode,
+        ..ScreenConfig::default()
+    });
+    let mut terminal = setup.terminal("\x1b[?25l");
+    terminal.set_cell_size(setup.layout.cell);
+    terminal.feed(text.as_bytes());
+    setup.draw(&terminal, FOCUSED)
+}
+
+/// An escape code that displays these pixels.
+fn picture(width: usize, pixels: &[[u8; 4]], keys: &str) -> String {
+    let height = pixels.len() / width;
+    let data = base64::encode(pixels.as_flattened());
+    format!("\x1b_Ga=T,f=32,s={width},v={height},{keys};{data}\x1b\\")
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const WHITE: [u8; 4] = [255; 4];
+const NOTHING: [u8; 4] = [0, 255, 0, 0];
+
+/// Pixel `x`, `y` from the corner of a cell.
+fn in_cell(setup: &Setup, image: &Image, (row, col): (usize, usize), x: u32, y: u32) -> [u8; 4] {
+    let (left, top) = setup.layout.cell_origin(Point { row, col });
+    image.pixel(left + x, top + y)
+}
+
+fn close(a: [u8; 4], b: [u8; 4]) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2)
+}
+
+#[test]
+fn images_keep_every_pixel_at_their_own_size() {
+    let mut setup = Setup::new(10, 4);
+    let pixels = [RED, BLUE, WHITE, [10, 20, 30, 255], BLUE, RED];
+    let text = format!("\x1b[2;3H{}", picture(3, &pixels, "X=2,Y=1"));
+    let image = with_images(&mut setup, ScreenMode::Color, &text);
+    for (index, pixel) in (0u32..).zip(pixels) {
+        let found = in_cell(&setup, &image, (1, 2), 2 + index % 3, 1 + index / 3);
+        assert_eq!(found, pixel, "{index}");
+    }
+    let lit = image
+        .rgba
+        .chunks(4)
+        .filter(|pixel| pixel[..3] != [0; 3])
+        .count();
+    assert_eq!(lit, 6);
+}
+
+#[test]
+fn a_mono_screen_shows_images_in_its_own_light() {
+    let mut setup = Setup::new(10, 4);
+    let grey = [128, 128, 128, 255];
+    let text = picture(4, &[WHITE, grey, BLUE, RED], "q=0");
+    let image = with_images(&mut setup, ScreenMode::Mono, &text);
+    let [white, grey, blue, red] = [0, 1, 2, 3].map(|x| in_cell(&setup, &image, (0, 0), x, 0));
+    assert!(close(white, [255, 176, 0, 255]), "{white:?}");
+    for (brighter, darker) in [(white, grey), (grey, blue), (white, red), (red, blue)] {
+        assert!(
+            brighter[0] > darker[0] + 10 && brighter[1] > darker[1],
+            "{brighter:?} {darker:?}"
+        );
+    }
+    assert!([grey, blue, red].iter().all(|pixel| pixel[2] == 0));
+}
+
+#[test]
+fn pictures_are_stacked() {
+    let mut setup = Setup::new(10, 4);
+    let (w, h) = setup.layout.cell;
+    let centre = |setup: &Setup, image: &Image, col| in_cell(setup, image, (0, col), w / 2, h / 2);
+    // A block character, a cell with a background, and an empty one.
+    let text = "\x1b[32m█\x1b[0;42m \x1b[m \r";
+    let [r, g, b] = xterm_color(2);
+    let green = [r, g, b, 255];
+    for (z, expected) in [
+        (0, [RED, RED, RED]),
+        (-1, [green, RED, RED]),
+        (-1_073_741_824, [green, RED, RED]),
+        (-1_073_741_825, [green, green, RED]),
+    ] {
+        let text = format!("{text}{}", picture(1, &[RED], &format!("c=3,r=1,z={z}")));
+        let image = with_images(&mut setup, ScreenMode::Color, &text);
+        for (col, expected) in expected.into_iter().enumerate() {
+            let found = centre(&setup, &image, col);
+            assert!(close(found, expected), "z={z} column {col}: {found:?}");
+        }
+    }
+    // The order follows z, then the id, not the time.
+    for (first, second, top) in [
+        ("i=1", "i=2", BLUE),
+        ("i=2", "i=1", RED),
+        ("z=1", "z=0", RED),
+    ] {
+        let text = [
+            picture(1, &[RED], &format!("c=1,r=1,C=1,{first}")),
+            picture(1, &[BLUE], &format!("c=1,r=1,C=1,{second}")),
+        ]
+        .concat();
+        let image = with_images(&mut setup, ScreenMode::Color, &text);
+        assert_eq!(centre(&setup, &image, 0), top, "{first} {second}");
+    }
+}
+
+#[test]
+fn transparent_pixels_show_what_is_below() {
+    let mut setup = Setup::new(10, 4);
+    let text = [
+        "\x1b[44m          \x1b[m\r".to_owned(),
+        picture(2, &[NOTHING, [255, 0, 0, 128]], "C=1"),
+        picture(2, &[NOTHING, WHITE], "C=1,c=8,r=4,X=0"),
+    ]
+    .concat();
+    let image = with_images(&mut setup, ScreenMode::Color, &text);
+    let blue = in_cell(&setup, &image, (0, 9), 5, 5);
+    assert_eq!(in_cell(&setup, &image, (0, 0), 0, 0), blue);
+    let mixed = in_cell(&setup, &image, (0, 0), 1, 0);
+    // Half of the light of each.
+    let half = |a: u8, b: u8| {
+        let light = |value: u8| (f32::from(value) / 255.0).powf(2.2);
+        (((light(a) + light(b)) / 2.0).powf(1.0 / 2.2) * 255.0) as u8
+    };
+    let expected = [half(255, blue[0]), half(0, blue[1]), half(0, blue[2]), 255];
+    let near = mixed.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 4);
+    assert!(near, "{mixed:?} {expected:?}");
+    // The green of the invisible pixels appears nowhere between them and white.
+    for x in 0..setup.layout.cell.0 * 8 {
+        let [r, g, b, _] = in_cell(&setup, &image, (2, 0), x, 0);
+        assert!(r == g && g == b, "{x}: {r} {g} {b}");
+    }
+}
+
+#[test]
+fn scaling_fills_the_cells_and_takes_all_pixels_into_account() {
+    let mut setup = Setup::new(10, 4);
+    let (w, h) = setup.layout.cell;
+    let text = picture(1, &[RED], "c=4,r=2");
+    let image = with_images(&mut setup, ScreenMode::Color, &text);
+    let lit = image
+        .rgba
+        .chunks(4)
+        .filter(|pixel| pixel[..3] == RED[..3])
+        .count();
+    assert_eq!(lit as u32, 4 * w * 2 * h);
+
+    // Fine stripes become an even grey, with half of the light of white.
+    let stripes: Vec<[u8; 4]> = (0..160 * 160)
+        .map(|index| {
+            if index % 2 == 0 {
+                WHITE
+            } else {
+                [0, 0, 0, 255]
+            }
+        })
+        .collect();
+    let image = with_images(
+        &mut setup,
+        ScreenMode::Color,
+        &picture(160, &stripes, "c=2,r=1"),
+    );
+    for x in 0..2 * w {
+        let found = in_cell(&setup, &image, (0, 0), x, h / 2);
+        assert!(found[0].abs_diff(188) <= 12, "{x}: {found:?}");
+    }
+}
+
+#[test]
+fn a_part_of_an_image_is_sampled_as_asked() {
+    let mut setup = Setup::new(10, 4);
+    let pixels = [RED, WHITE, BLUE, RED];
+    let mut row = |keys: &str| {
+        let text = picture(4, &pixels, &format!("x=1,w=2,c=8,r=1,{keys}"));
+        let image = with_images(&mut setup, ScreenMode::Color, &text);
+        let width = setup.layout.cell.0 * 8;
+        (0..width)
+            .map(|x| in_cell(&setup, &image, (0, 0), x, 3))
+            .collect::<Vec<_>>()
+    };
+    let nearest = row("k=2");
+    let half = nearest.len() / 2;
+    assert!(nearest[..half].iter().all(|pixel| *pixel == WHITE));
+    assert!(nearest[half..].iter().all(|pixel| *pixel == BLUE));
+    let separate = row("k=1");
+    assert_eq!((separate[0], separate[2 * half - 1]), (WHITE, BLUE));
+    assert!(separate[half][0] > 20 && separate[half][0] < 235, "blended");
+    let smooth = row("k=0");
+    assert!(smooth[0][1] < 250, "blended with the red pixel beside it");
+}
+
+#[test]
+fn images_stay_within_their_cells() {
+    let mut setup = Setup::new(10, 4);
+    let (w, h) = setup.layout.cell;
+    let rows = |setup: &Setup, image: &Image| -> Vec<bool> {
+        let lit = |row| in_cell(setup, image, (row, 0), 1, h / 2)[0] > 0;
+        (0..4).map(lit).collect()
+    };
+    // Scrolled half out at the top.
+    let tall = picture(1, &[RED], "c=1,r=3,C=1");
+    let image = with_images(&mut setup, ScreenMode::Color, &format!("{tall}\x1b[4;1H\n"));
+    assert_eq!(rows(&setup, &image), [true, true, false, false]);
+    // Cut off at a margin: the lower part is left.
+    let text = format!(
+        "\x1b[2;1H{}\x1b[2;4r\x1b[S",
+        picture(1, &[RED, BLUE], "c=1,r=2,C=1")
+    );
+    let image = with_images(&mut setup, ScreenMode::Color, &text);
+    assert_eq!(in_cell(&setup, &image, (1, 0), 1, h / 2), BLUE);
+    assert_eq!(in_cell(&setup, &image, (2, 0), 1, h / 2)[..3], [0; 3]);
+    // Past the right edge and the bottom: not in the padding around the text.
+    let text = format!("\x1b[4;10H{}", picture(1, &[RED], "c=5,r=5,C=1"));
+    let image = with_images(&mut setup, ScreenMode::Color, &text);
+    let lit = image.rgba.chunks(4).filter(|pixel| pixel[0] > 0).count();
+    assert_eq!(lit as u32, w * h);
+}
+
+#[test]
+fn images_disappear_and_change_between_frames() {
+    let mut setup = Setup::new(10, 4);
+    let mut terminal = setup.terminal("\x1b[?25l");
+    terminal.set_cell_size(setup.layout.cell);
+    let mut light = |setup: &mut Setup, text: &str| {
+        terminal.feed(text.as_bytes());
+        let image = setup.draw(&terminal, FOCUSED);
+        in_cell(setup, &image, (0, 0), 1, 1)[0]
+    };
+    assert_eq!(
+        light(&mut setup, &picture(1, &[WHITE], "i=1,c=1,r=1,C=1")),
+        255
+    );
+    let dark = picture(1, &[[0, 0, 0, 255]], "i=1,c=1,r=1,C=1");
+    assert_eq!(light(&mut setup, &dark), 0);
+    assert_eq!(
+        light(&mut setup, &picture(1, &[WHITE], "i=1,c=1,r=1,C=1")),
+        255
+    );
+    assert_eq!(light(&mut setup, "\x1b[2J"), 0);
+}
+
 /// One connection for all tests: the Vulkan loader crashes now and then when several threads
 /// create and destroy instances at the same time.
 fn shared_gpu() -> Gpu {
     static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
     GPU.get_or_init(|| Gpu::headless().expect("a Vulkan driver"))
         .clone()
+}
+
+#[test]
+fn flat_images_stay_visible() {
+    let mut setup = Setup::new(20, 6);
+    let line = picture(300, &[RED; 300], "c=5");
+    let image = with_images(&mut setup, ScreenMode::Color, &line);
+    let lit = (0..image.height).any(|y| image.pixel(setup.layout.origin.0 + 5, y) == RED);
+    assert!(lit);
+}
+
+/// A red image on the first cells, with the cursor on it.
+fn under_cursor(setup: &mut Setup, z: i32, preedit: &str) -> Image {
+    setup.theme = Theme::new(&ScreenConfig {
+        mode: ScreenMode::Color,
+        ..ScreenConfig::default()
+    });
+    let mut terminal = setup.terminal("");
+    terminal.set_cell_size(setup.layout.cell);
+    terminal.feed(picture(1, &[RED], &format!("c=6,r=2,C=1,z={z}")).as_bytes());
+    let overlay = Overlay {
+        focused: true,
+        preedit,
+        bar: "",
+        link: None,
+    };
+    setup.draw(&terminal, overlay)
+}
+
+#[test]
+fn the_cursor_is_above_images_below_the_text() {
+    let mut setup = Setup::new(20, 6);
+    let image = under_cursor(&mut setup, -1, "");
+    assert_ne!(in_cell(&setup, &image, (0, 0), 3, 3), RED);
+    assert_eq!(in_cell(&setup, &image, (0, 1), 3, 3), RED);
+    let image = under_cursor(&mut setup, 0, "");
+    assert_eq!(in_cell(&setup, &image, (0, 0), 3, 3), RED);
+
+    // Where the colours are swapped already, it has those of ordinary text.
+    setup.theme = Theme::new(&ScreenConfig {
+        mode: ScreenMode::Color,
+        ..ScreenConfig::default()
+    });
+    let mut terminal = setup.terminal("\x1b[7m      \x1b[H");
+    terminal.set_cell_size(setup.layout.cell);
+    terminal.feed(picture(1, &[RED], "c=6,r=2,C=1,z=-1").as_bytes());
+    let image = setup.draw(&terminal, FOCUSED);
+    assert_ne!(in_cell(&setup, &image, (0, 0), 3, 3), RED);
+}
+
+#[test]
+fn composed_text_is_above_all_images() {
+    let mut setup = Setup::new(20, 6);
+    for z in [-1, 0, 5] {
+        let image = under_cursor(&mut setup, z, "ni");
+        for col in 0..2 {
+            assert_ne!(in_cell(&setup, &image, (0, col), 0, 0), RED, "{z} {col}");
+        }
+        assert_eq!(in_cell(&setup, &image, (0, 3), 0, 0), RED);
+    }
+}
+
+#[test]
+fn a_bar_covers_the_last_row_or_the_first_one() {
+    let mut setup = Setup::new(20, 6);
+    let mut terminal = setup.terminal("\x1b[?25lup\x1b[6;1Hdown");
+    let overlay = Overlay {
+        bar: "Search: 中x",
+        ..FOCUSED
+    };
+    // The end of a row, where the bar has no text.
+    let covered = |setup: &mut Setup, terminal: &Terminal| {
+        let image = setup.draw(terminal, overlay);
+        [0, 5].map(|row| in_cell(setup, &image, (row, 19), 2, 2)[0] > 100)
+    };
+    assert_eq!(covered(&mut setup, &terminal), [false, true]);
+    let mut search = terminal.start_search("down", Seek::Here);
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(terminal.search(&mut search, later), Some(true));
+    assert_eq!(covered(&mut setup, &terminal), [true, false]);
+    // The end of long text is what counts.
+    let long = "x".repeat(50) + "中";
+    let bar = |text| Overlay {
+        bar: text,
+        ..FOCUSED
+    };
+    terminal.clear_selection();
+    let short = setup.draw(&terminal, bar(&long[32..]));
+    assert!(setup.draw(&terminal, bar(&long)) == short);
+}
+
+#[test]
+fn a_link_is_underlined() {
+    let mut setup = Setup::new(20, 6);
+    let terminal = setup.terminal("\x1b[?25lab cd");
+    let link = Overlay {
+        link: Some(Span {
+            start: (0, 1),
+            end: (0, 2),
+        }),
+        ..FOCUSED
+    };
+    let plain = setup.draw(&terminal, FOCUSED);
+    let image = setup.draw(&terminal, link);
+    for (col, different) in [(0, false), (1, true), (3, false)] {
+        let light = |image| setup.light(image, 0, col, 1);
+        assert_eq!(light(&image) > light(&plain), different, "{col}");
+    }
+}
+
+#[test]
+fn emoji_have_their_colours_unless_the_screen_has_only_one() {
+    let mut setup = Setup::new(20, 6);
+    let mut hues = |mode| {
+        let mut image = with_images(&mut setup, mode, "\u{1f34e}");
+        // System fonts need a moment.
+        let start = Instant::now();
+        while image.rgba.iter().all(|value| matches!(value, 0 | 255)) {
+            assert!(start.elapsed() < Duration::from_secs(60), "no emoji");
+            std::thread::sleep(Duration::from_millis(20));
+            setup.glyphs.receive();
+            image = with_images(&mut setup, mode, "\u{1f34e}");
+        }
+        let (mut red, mut amber) = (0, 0);
+        for y in 0..setup.layout.cell.1 {
+            for x in 0..2 * setup.layout.cell.0 {
+                let [r, g, b, _] = in_cell(&setup, &image, (0, 0), x, y);
+                red += usize::from(r > 120 && g < r / 2 && b > 10);
+                amber += usize::from(r > 120 && g > r / 2 && b < 10);
+            }
+        }
+        (red, amber)
+    };
+    // An apple.
+    let (red, _) = hues(ScreenMode::Color);
+    assert!(red > 30, "{red}");
+    let (red, amber) = hues(ScreenMode::Mono);
+    assert!(red == 0 && amber > 30, "{red} {amber}");
 }

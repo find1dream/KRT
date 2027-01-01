@@ -45,10 +45,24 @@ impl Session {
         colors: ReportedColors,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, PtyError> {
+        Self::with_cell(command, size, (0, 0), scrollback, colors, notify)
+    }
+
+    /// Like [`Session::spawn`] if the width and height of a cell in pixels are known.
+    pub fn with_cell(
+        command: &Command,
+        size: Size,
+        cell: (u32, u32),
+        scrollback: usize,
+        colors: ReportedColors,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, PtyError> {
+        let mut terminal = Terminal::new(size, scrollback, colors);
+        terminal.set_cell_size(cell);
         Ok(Self {
-            terminal: Terminal::new(size, scrollback, colors),
-            pty: Pty::spawn(command, size, notify)?,
-            cell: (0, 0),
+            terminal,
+            pty: Pty::spawn(command, size, cell, notify)?,
+            cell,
             backlog: Vec::new(),
             closed: false,
             drain_until: None,
@@ -116,10 +130,6 @@ impl Session {
         if let Err(error) = self.pty.write(bytes) {
             warn!(%error, "input lost");
         }
-    }
-
-    pub fn resize(&mut self, size: Size) {
-        self.fit(size, self.cell);
     }
 
     /// Changes the size of the screen and how many pixels a cell has, and tells the program.

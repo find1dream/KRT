@@ -21,6 +21,7 @@ pub(super) fn draw(c: char, metrics: Metrics) -> Option<Glyph> {
         _ => canvas.lines(arms(c)?),
     }
     Some(Glyph {
+        colored: false,
         left: 0,
         top: 0,
         width: canvas.width as u32,

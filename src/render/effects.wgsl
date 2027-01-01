@@ -15,15 +15,21 @@ struct Settings {
     vignette: f32,
     noise: f32,
     flicker: f32,
-    // Afterglow: new = old * decay - loss.
-    decay: f32,
+    // What the afterglow loses besides a factor.
     loss: f32,
+    mask: f32,
+    // Part of the glass that the picture covers while the tube is switched on or off.
+    beam: vec2f,
+    brightness: f32,
+    unused: f32,
+    // What a collapsed picture looks like.
+    line: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> settings: Settings;
 // The picture a pass works on.
 @group(0) @binding(1) var picture: texture_2d<f32>;
-// What it is combined with: the previous afterglow or the glow.
+// The glow.
 @group(0) @binding(2) var other: texture_2d<f32>;
 @group(0) @binding(3) var smooth_sampler: sampler;
 
@@ -41,12 +47,17 @@ fn cover(@builtin(vertex_index) index: u32) -> Varying {
 
 // ----- Afterglow -----
 
+// Fixed functions of the GPU combine these with the last afterglow, in its own texture. First
+// it gets darker: old * decay - loss.
 @fragment
-fn fade(in: Varying) -> @location(0) vec4f {
-    let at = vec2i(in.position.xy);
-    let lit = textureLoad(picture, at, 0);
-    let old = textureLoad(other, at, 0).rgb;
-    return vec4f(max(lit.rgb, old * settings.decay - settings.loss), lit.a);
+fn fade() -> @location(0) vec4f {
+    return vec4f(vec3f(settings.loss), 0.0);
+}
+
+// Then what is lit now is added where it is brighter.
+@fragment
+fn light(in: Varying) -> @location(0) vec4f {
+    return textureLoad(picture, vec2i(in.position.xy), 0);
 }
 
 // ----- Glow -----
@@ -111,12 +122,20 @@ fn glass(in: Varying) -> @location(0) vec4f {
     let pixel = vec2u(in.position.xy);
     var uv = in.uv;
     var inside = 1.0;
+    var lit = 1.0;
     var surface: vec4f;
-    if settings.bulge > 0.0 {
+    let moving = settings.beam.x < 1.0 || settings.beam.y < 1.0;
+    if settings.bulge > 0.0 || moving {
         uv = to_picture(in.uv);
         // Distance to the edge of the picture in pixels, for a smooth border.
         let edge = min(uv, 1.0 - uv) * settings.size;
         inside = clamp(min(edge.x, edge.y) + 0.5, 0.0, 1.0);
+        if moving {
+            uv = (uv - 0.5) / max(settings.beam, vec2f(1e-4)) + 0.5;
+            let size = settings.size * settings.beam;
+            let side = min(min(uv, 1.0 - uv) * size + 0.5, size);
+            lit = clamp(min(side.x, side.y), 0.0, 1.0);
+        }
         surface = textureSampleLevel(picture, smooth_sampler, uv, 0.0);
     } else {
         surface = textureLoad(picture, pixel, 0);
@@ -133,9 +152,18 @@ fn glass(in: Varying) -> @location(0) vec4f {
 
     var bezel = vec3f(0.006);
     if settings.glow > 0.0 {
-        let halo = textureSampleLevel(other, smooth_sampler, uv, 0.0).rgb;
+        let halo = textureSampleLevel(other, smooth_sampler, uv, 0.0).rgb * lit;
         light += halo * settings.glow * 0.9;
         bezel += halo * settings.glow * 0.08;
+    }
+
+    // Stripes in the three colours, a third of a scanline wide. They belong to the glass, so the
+    // halo behind it has them too.
+    if settings.mask > 0.0 {
+        let stripe = pixel.x / max(u32(settings.period / 3.0 + 0.5), 1u) % 3u;
+        var tint = vec3f(1.0 - 0.6 * settings.mask);
+        tint[stripe] = 1.0 + 0.6 * settings.mask;
+        light *= tint;
     }
 
     if settings.vignette > 0.0 {
@@ -151,6 +179,13 @@ fn glass(in: Varying) -> @location(0) vec4f {
     if settings.noise > 0.0 {
         let grain = random(pixel.x, pixel.y, tick) - 0.5;
         light += (light * 0.5 + 0.01) * grain * settings.noise;
+    }
+    if moving {
+        // All the light of the picture is in the line that is left of it.
+        light = (light + settings.line.rgb * pow(1.0 - settings.beam.y, 8.0)) * settings.brightness;
+        // There is only background around it. The margin of the picture always is.
+        light *= lit;
+        surface.a = mix(textureLoad(picture, vec2i(0), 0).a, surface.a, lit);
     }
     return mix(vec4f(bezel, 1.0), vec4f(light, surface.a), inside);
 }

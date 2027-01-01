@@ -1,5 +1,7 @@
 //! Cells and rows.
 
+use std::sync::Arc;
+
 /// A colour attribute as requested by a program, before any theme is applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Color {
@@ -62,14 +64,26 @@ impl Marks {
     }
 }
 
+/// What hardly any cell has.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Extra {
+    marks: Marks,
+    /// Only kept for placeholders of images, where it has a meaning.
+    underline_color: Color,
+    /// The row, column and highest byte of the id of an image that a placeholder stands for,
+    /// if they do not follow from its marks and neighbours.
+    tile: Option<[u32; 3]>,
+    /// What a program wants to open from here.
+    link: Option<Arc<str>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub c: char,
     pub fg: Color,
     pub bg: Color,
     pub flags: Flags,
-    /// Boxed because almost no cell has marks.
-    marks: Option<Box<Marks>>,
+    extra: Option<Box<Extra>>,
 }
 
 impl Default for Cell {
@@ -89,16 +103,45 @@ impl Cell {
             fg,
             bg,
             flags,
-            marks: None,
+            extra: None,
         }
     }
 
     pub fn add_mark(&mut self, mark: char) {
-        self.marks.get_or_insert_default().push(mark);
+        let extra = self.extra.get_or_insert_default();
+        extra.marks.push(mark);
+        // They say something else now.
+        extra.tile = None;
+    }
+
+    pub fn tile(&self) -> Option<[u32; 3]> {
+        self.extra.as_ref()?.tile
+    }
+
+    pub fn set_tile(&mut self, tile: [u32; 3]) {
+        self.extra.get_or_insert_default().tile = Some(tile);
+    }
+
+    pub fn link(&self) -> Option<&Arc<str>> {
+        self.extra.as_ref()?.link.as_ref()
+    }
+
+    pub fn set_link(&mut self, link: Arc<str>) {
+        self.extra.get_or_insert_default().link = Some(link);
+    }
+
+    pub fn underline_color(&self) -> Color {
+        self.extra
+            .as_ref()
+            .map_or(Color::Default, |extra| extra.underline_color)
+    }
+
+    pub fn set_underline_color(&mut self, color: Color) {
+        self.extra.get_or_insert_default().underline_color = color;
     }
 
     pub fn marks(&self) -> impl Iterator<Item = char> + '_ {
-        self.marks.iter().flat_map(|marks| marks.iter())
+        self.extra.iter().flat_map(|extra| extra.marks.iter())
     }
 }
 

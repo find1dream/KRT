@@ -10,6 +10,7 @@ use fontdb::{Database, FaceInfo, ID, Source, Style};
 use swash::FontRef;
 use swash::scale::ScaleContext;
 use tracing::{debug, info, warn};
+use unicode_width::UnicodeWidthChar;
 
 use super::raster::{self, Request};
 use super::{FontError, Glyph, GlyphKey, glyph_id};
@@ -183,6 +184,11 @@ fn has_family(face: &FaceInfo, family: &str) -> bool {
 }
 
 /// Zero for the regular face of a family, more the further a face is from it.
+fn is_for_emoji(face: &FaceInfo) -> bool {
+    let mut names = face.families.iter().map(|(name, _)| name);
+    names.any(|name| name.to_lowercase().contains("emoji"))
+}
+
 fn irregularity(face: &FaceInfo) -> u32 {
     let slanted = u32::from(face.style != Style::Normal);
     let stretched = u32::from(face.stretch.to_number().abs_diff(5));
@@ -228,10 +234,18 @@ fn locale() -> String {
         .unwrap_or_default()
 }
 
+/// Whether a character may be a picture by default. In these blocks those are two cells wide, as
+/// are a few others that emoji fonts do not have.
+fn is_emoji(c: char) -> bool {
+    matches!(c, '\u{2300}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}') && c.width() == Some(2)
+}
+
 struct Finder {
     database: Database,
     /// Faces in the order they are tried.
     order: Vec<ID>,
+    /// Faces made for emoji. Others have some of them too, but without colours.
+    emoji: Vec<ID>,
     /// Which face has a character, if any.
     found: HashMap<char, Option<ID>>,
     context: ScaleContext,
@@ -253,50 +267,61 @@ impl Finder {
         let mut faces: Vec<&FaceInfo> = database.faces().collect();
         faces.sort_by_cached_key(|face| {
             let family = face.families.first().map(|(name, _)| name.clone());
-            (rank(face), !face.monospaced, irregularity(face), family)
+            (
+                rank(face),
+                is_for_emoji(face),
+                !face.monospaced,
+                irregularity(face),
+                family,
+            )
         });
+        let emoji = faces.iter().filter(|face| is_for_emoji(face));
+        let emoji = emoji.map(|face| face.id).collect();
         let order = faces.into_iter().map(|face| face.id).collect();
         Self {
             database,
             order,
+            emoji,
             found: HashMap::new(),
             context: ScaleContext::new(),
         }
     }
 
-    fn face_for(&mut self, c: char) -> Option<ID> {
+    fn draw(&mut self, request: &Request) -> Glyph {
+        let c = request.key.c;
         if let Some(found) = self.found.get(&c) {
-            return *found;
+            let glyph = found.and_then(|face| self.draw_with(face, request));
+            return glyph.unwrap_or_default();
         }
-        let found = self.order.iter().copied().find(|id| {
-            self.database
-                .with_face_data(*id, |data, index| {
-                    FontRef::from_index(data, index as usize)
-                        .is_some_and(|font| glyph_id(&font, c).is_some())
-                })
-                .unwrap_or(false)
-        });
-        if found.is_none() {
-            debug!("a character is missing from every font");
+        let emoji = is_emoji(c);
+        let first = if emoji { self.emoji.as_slice() } else { &[] };
+        let faces: Vec<ID> = first.iter().chain(&self.order).copied().collect();
+        for face in faces {
+            let Some(glyph) = self.draw_with(face, request) else {
+                continue;
+            };
+            // Some fonts have emoji in a format that is not supported.
+            if emoji && glyph.coverage.is_empty() {
+                continue;
+            }
+            self.found.insert(c, Some(face));
+            return glyph;
         }
-        self.found.insert(c, found);
-        found
+        debug!("a character is missing from every font");
+        self.found.insert(c, None);
+        Glyph::default()
     }
 
-    fn draw(&mut self, request: &Request) -> Glyph {
-        let Some(face) = self.face_for(request.key.c) else {
-            return Glyph::default();
-        };
+    /// Nothing if the font does not have the character.
+    fn draw_with(&mut self, face: ID, request: &Request) -> Option<Glyph> {
         let position = self.order.iter().position(|id| *id == face).unwrap_or(0) as u64;
         let context = &mut self.context;
-        self.database
-            .with_face_data(face, |data, index| {
-                let font = FontRef::from_index(data, index as usize)?;
-                let id = glyph_id(&font, request.key.c)?;
-                Some(raster::draw(context, font, [position, 0], id, request))
-            })
-            .flatten()
-            .unwrap_or_default()
+        let draw = |data: &[u8], index: u32| {
+            let font = FontRef::from_index(data, index as usize)?;
+            let id = glyph_id(&font, request.key.c)?;
+            Some(raster::draw(context, font, [position, 0], id, request))
+        };
+        self.database.with_face_data(face, draw).flatten()
     }
 }
 
@@ -374,7 +399,8 @@ mod tests {
     fn configured_families_come_first() {
         let first_family = |families: &[String]| {
             let mut finder = Finder::new(scan(), families);
-            let face = finder.face_for('直').unwrap();
+            finder.draw(&request('直'));
+            let face = finder.found[&'直'].unwrap();
             finder.database.face(face).unwrap().families[0].0.clone()
         };
         assert_eq!(

@@ -43,6 +43,7 @@ pub enum Shortcut {
     PageDown,
     Top,
     Bottom,
+    Search,
 }
 
 /// The character that counts while Ctrl is held: programs know only Latin letters, so other
@@ -67,6 +68,7 @@ pub fn shortcut(key: Key<'_>, mods: Modifiers, alternate: bool) -> Option<Shortc
         Key::Text(text) if ctrl => match text {
             "C" | "c" if shift => Some(Shortcut::Copy),
             "V" | "v" if shift => Some(Shortcut::Paste),
+            "F" | "f" if shift => Some(Shortcut::Search),
             "+" | "=" => Some(Shortcut::ZoomIn),
             "-" if !shift => Some(Shortcut::ZoomOut),
             "0" => Some(Shortcut::ZoomReset),
@@ -260,6 +262,8 @@ mod tests {
         let text = |text, mods| shortcut(Key::Text(text), mods, false);
         assert_eq!(text("C", CTRL_SHIFT), Some(Shortcut::Copy));
         assert_eq!(text("c", CTRL), None);
+        assert_eq!(text("F", CTRL_SHIFT), Some(Shortcut::Search));
+        assert_eq!(text("f", CTRL), None);
         assert_eq!(text("+", CTRL_SHIFT), Some(Shortcut::ZoomIn));
         assert_eq!(text("_", CTRL_SHIFT), None);
         assert_eq!(text("0", NONE), None);

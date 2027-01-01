@@ -1,5 +1,7 @@
 //! Where cells are on the glass.
 
+use std::ops::Range;
+
 use crate::config::Level;
 use crate::term::{Point, Size};
 
@@ -97,6 +99,29 @@ impl Curvature {
         )
     }
 
+    /// Rows of pixels in the window, `height` pixels high, that show some rows of the picture.
+    pub fn rows_in_window(self, rows: &Range<u32>, height: u32) -> Range<u32> {
+        if rows.is_empty() {
+            return 0..0;
+        }
+        let half = height as f32 / 2.0;
+        let bulge = self.bulge();
+        // The glass moves each row towards the middle, most of all at the left and right edge.
+        let places = |row: u32| {
+            let y = row as f32 / half - 1.0;
+            [y, y / (1.0 + bulge)].map(|y| (y + 1.0) * half)
+        };
+        let [[a, b], [c, d]] = [places(rows.start), places(rows.end)];
+        // What surrounds the picture reflects its edges. One pixel more for filtering.
+        let first = if rows.start == 0 { 0.0 } else { a.min(b) - 1.0 };
+        let last = if rows.end >= height {
+            height
+        } else {
+            (c.max(d) + 1.0).ceil() as u32
+        };
+        first.floor() as u32..last.min(height)
+    }
+
     /// The inverse of [`Curvature::to_picture`] for positions within the picture.
     pub fn to_window(self, (x, y): (f32, f32)) -> (f32, f32) {
         let (px, py) = (2.0 * x - 1.0, 2.0 * y - 1.0);
@@ -172,6 +197,25 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn rows_are_found_in_the_window(
+            bulge in 0.0f32..=1.0,
+            x in 0.0f32..=1.0,
+            y in 0u32..500,
+            start in 0u32..500,
+            length in 1u32..100,
+        ) {
+            let curvature = Curvature::new(Level::try_from(bulge).unwrap());
+            let rows = start..(start + length).min(500);
+            let (_, seen) = curvature.to_picture((x, (y as f32 + 0.5) / 500.0));
+            // Filtering mixes neighbouring rows.
+            let seen = seen * 500.0 - 0.5;
+            let needed = seen.ceil() >= rows.start as f32 && seen.floor() < rows.end as f32;
+            if needed {
+                prop_assert!(curvature.rows_in_window(&rows, 500).contains(&y));
+            }
+        }
+
         #[test]
         fn cells_contain_their_own_pixels(
             w in 1u32..3000, h in 1u32..3000, cw in 1u32..60, ch in 1u32..60,

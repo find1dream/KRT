@@ -5,16 +5,23 @@
 
 mod control;
 mod decode;
+mod film;
+pub mod placeholder;
 mod placement;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-pub use placement::{Canvas, Picture};
+pub use film::Frame;
+pub use placeholder::PLACEHOLDER;
+use placeholder::Tile;
+pub use placement::{Canvas, Picture, Sampling};
 
 use control::{Control, Malformed};
 use decode::Encoding;
+use film::{Blend, Controls, Drawing, Film, Patch};
 use placement::{Placement, Request};
 
 use crate::base64;
@@ -25,29 +32,51 @@ const MAX_IMAGES: usize = 1024;
 const MAX_PLACEMENTS: usize = 1024;
 /// Memory of all images together.
 const MAX_TOTAL: usize = 256 << 20;
+/// Memory of the frames of all animations, besides the first ones.
+const MAX_FRAMES_TOTAL: usize = 512 << 20;
 
 /// Decompressed bytes allowed at once, and per second after that. A few kilobytes can expand to
 /// gigabytes, which would keep the processor busy long after the program was stopped.
 const WORK_BURST: f64 = (512 << 20) as f64;
 const WORK_PER_SECOND: f64 = (256 << 20) as f64;
+/// Copying bytes is this many times faster than decompressing them.
+const COPY_SPEED: usize = 8;
 
+/// The key of the next image or frame.
+static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// A number that was never returned before.
+fn new_key() -> u64 {
+    NEXT_KEY.fetch_add(1, Ordering::Relaxed)
+}
+
+const NO_IMAGE: Failure = Failure {
+    code: "ENOENT",
+    message: "no such image",
+};
+const NO_SPACE: Failure = Failure {
+    code: "ENOSPC",
+    message: "too many frames",
+};
 const TOO_MUCH_WORK: Failure = Failure {
     code: "EBUSY",
-    message: "too much compressed data, try again later",
+    message: "too much work, try again later",
 };
 
 /// Pictures sent by programs.
 #[derive(Debug, Default)]
 pub struct Graphics {
+    /// No animation goes on before.
+    resting_until: Option<Instant>,
     /// Oldest first.
     images: Vec<Image>,
     /// On the primary and the alternate screen, oldest first.
     placements: [Vec<Placement>; 2],
+    /// Those that only placeholders refer to.
+    virtuals: Vec<Placement>,
     upload: Option<Upload>,
     /// The last id that was chosen for a program.
     last_id: u32,
-    /// The key of the last image.
-    last_key: u64,
     allowance: Allowance,
 }
 
@@ -85,12 +114,28 @@ impl Allowance {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     /// Never used twice, unlike the other names.
-    key: u64,
+    pub key: u64,
     /// Chosen by the program, zero if it did not.
     pub id: u32,
     /// Another name chosen by the program, zero if it did not.
     pub number: u32,
-    pub pixels: Pixels,
+    film: Film,
+}
+
+impl Image {
+    /// What is visible of it now.
+    pub fn shown(&self) -> &Frame {
+        self.film.shown()
+    }
+
+    /// Memory of the image without an animation.
+    fn bytes(&self) -> usize {
+        self.shown().pixels.rgba.len()
+    }
+
+    fn is_nameless(&self) -> bool {
+        self.id == 0 && self.number == 0
+    }
 }
 
 /// Pixels in the order red, green, blue, alpha. Not premultiplied.
@@ -99,6 +144,34 @@ pub struct Pixels {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Nothing behind it shows through.
+    pub opaque: bool,
+}
+
+impl Pixels {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let opaque = film::is_opaque(&rgba);
+        Self {
+            width,
+            height,
+            rgba,
+            opaque,
+        }
+    }
+
+    /// Where a pixel is in the data.
+    fn offset(&self, x: u32, y: u32) -> usize {
+        (y as usize * self.width as usize + x as usize) * 4
+    }
+
+    /// A copy of a rectangle, which must be inside.
+    fn part(&self, (x, y): (u32, u32), (width, height): (u32, u32)) -> Self {
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for row in y..y + height {
+            rgba.extend_from_slice(&self.rgba[self.offset(x, row)..][..width as usize * 4]);
+        }
+        Self::new(width, height, rgba)
+    }
 }
 
 /// Why a command failed, as told to the program.
@@ -123,6 +196,7 @@ struct Recipient {
     id: u32,
     number: u32,
     placement: u32,
+    frame: u32,
     /// 1: only failures, 2: nothing.
     quiet: u32,
 }
@@ -147,6 +221,9 @@ impl Recipient {
         if self.placement != 0 {
             names.push(format!("p={}", self.placement));
         }
+        if self.frame != 0 {
+            names.push(format!("r={}", self.frame));
+        }
         let names = names.join(",");
         Some(match result {
             Ok(()) => format!("\x1b_G{names};OK\x1b\\"),
@@ -155,14 +232,22 @@ impl Recipient {
     }
 }
 
+/// What happens to an image once it is complete.
+#[derive(Debug, Clone, Copy)]
+enum Purpose {
+    /// Only tests whether it can be read.
+    Query,
+    Keep,
+    Display(Request),
+    /// It is a part of an existing image.
+    Frame(Drawing),
+}
+
 /// An image that is arriving, possibly in several commands.
 #[derive(Debug)]
 struct Upload {
     recipient: Recipient,
-    /// Only tests whether the image can be read.
-    query: bool,
-    /// Displays the image once it is complete.
-    request: Option<Request>,
+    purpose: Purpose,
     /// What is wrong is reported at the end, when all chunks were skipped.
     encoding: Result<Encoding, Failure>,
     data: Vec<u8>,
@@ -172,8 +257,7 @@ impl Upload {
     fn new(
         control: &Control<'_>,
         recipient: Recipient,
-        query: bool,
-        request: Option<Request>,
+        purpose: Purpose,
     ) -> Result<Self, Malformed> {
         let medium = control.letter(b't')?.unwrap_or(b'd');
         let (format, compression) = (control.number(b'f')?, control.letter(b'o')?);
@@ -186,13 +270,15 @@ impl Upload {
         } else if recipient.id != 0 && recipient.number != 0 {
             Err(Failure::invalid("both an id and a number"))
         } else {
-            let supported = request.map_or(Ok(()), |request| request.check());
+            let supported = match purpose {
+                Purpose::Display(request) => request.check(),
+                _ => Ok(()),
+            };
             supported.and_then(|()| Encoding::new(format, width, height, compression))
         };
         Ok(Self {
             recipient,
-            query,
-            request,
+            purpose,
             encoding,
             data: Vec::new(),
         })
@@ -216,6 +302,87 @@ impl Upload {
         self.encoding = Err(failure);
         self.data = Vec::new();
     }
+}
+
+fn parse_blend(mode: u32) -> Blend {
+    if mode == 1 {
+        Blend::Replace
+    } else {
+        Blend::Over
+    }
+}
+
+fn parse_drawing(control: &Control<'_>) -> Result<Drawing, Malformed> {
+    Ok(Drawing {
+        frame: control.number(b'r')?,
+        base: control.number(b'c')?,
+        background: control.number(b'Y')?.to_be_bytes(),
+        at: (control.number(b'x')?, control.number(b'y')?),
+        gap: control.signed(b'z')?,
+        blend: parse_blend(control.number(b'X')?),
+    })
+}
+
+fn parse_patch(control: &Control<'_>) -> Result<Patch, Malformed> {
+    Ok(Patch {
+        from: control.number(b'r')?,
+        to: control.number(b'c')?,
+        source: (control.number(b'X')?, control.number(b'Y')?),
+        target: (control.number(b'x')?, control.number(b'y')?),
+        size: (control.number(b'w')?, control.number(b'h')?),
+        blend: parse_blend(control.number(b'C')?),
+    })
+}
+
+fn parse_controls(control: &Control<'_>) -> Result<Controls, Malformed> {
+    Ok(Controls {
+        state: control.number(b's')?,
+        loops: control.number(b'v')?,
+        show: control.number(b'c')?,
+        frame: control.number(b'r')?,
+        gap: control.signed(b'z')?,
+    })
+}
+
+/// Whether a value that is not the default has an effect for an action.
+fn is_supported(action: u8, key: u8, value: &str) -> bool {
+    let transmits = b"tTqf".contains(&action);
+    let displays = b"Tp".contains(&action);
+    let number: Option<u32> = value.parse().ok();
+    let is_positive = number.is_some_and(|number| number > 0);
+    let is_negative = value.parse::<i32>().is_ok_and(|number| number < 0);
+    match (action, key) {
+        // The keys of animations have meanings of their own.
+        (b'f' | b'c', b'x' | b'y' | b'c' | b'r' | b'Y') => return is_positive,
+        (b'f', b'X') | (b'c', b'C') => return value == "1",
+        (b'c', b'X' | b'w' | b'h') | (b'a', b'v' | b'r' | b'c') | (b'd', b'r') => {
+            return is_positive;
+        }
+        (b'f' | b'a', b'z') => return is_positive || is_negative,
+        (b'a', b's') => return matches!(value, "1" | "2" | "3"),
+        _ => {}
+    }
+    match key {
+        b'f' => transmits && matches!(value, "24" | "100"),
+        b'o' => transmits && value == "z",
+        b's' | b'v' => transmits && is_positive,
+        b'p' => (displays || action == b'd') && is_positive,
+        b'w' | b'h' | b'X' | b'Y' | b'c' | b'r' => displays && is_positive,
+        b'C' | b'U' => displays && value == "1",
+        b'k' => displays && matches!(value, "1" | "2"),
+        b'x' | b'y' => (displays || action == b'd') && is_positive,
+        b'z' => (displays || action == b'd') && (is_positive || is_negative),
+        b'd' => {
+            action == b'd'
+                && matches!(value.as_bytes(), [what] if *what != b'a' && b"ainrcpqxyzf".contains(&what.to_ascii_lowercase()))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a command that names `images`, and a placement unless it is zero, means this one.
+fn chosen_by_name(placement: &Placement, images: &HashSet<u64>, name: u32) -> bool {
+    images.contains(&placement.image) && (name == 0 || placement.id() == name)
 }
 
 /// What the terminal has to do after a command.
@@ -261,9 +428,16 @@ impl Graphics {
         let control = Control::parse(control)?;
         let action = control.letter(b'a')?;
         let quiet = control.number(b'q')?;
+        if action == Some(b'q')
+            && let Some(asked) = control.letter(b'e')?
+        {
+            return Ok(Self::report_features(&control, asked, quiet)?.into());
+        }
         let more = control.number(b'm')? != 0;
 
-        let continues = control.only_has(b"maqiI") && matches!(action, None | Some(b'f'));
+        // Only chunks have neither a format nor a size.
+        let continues =
+            control.only_has(b"maqiI") && matches!(action, None | Some(b't' | b'T' | b'q' | b'f'));
         let upload = self.upload.take();
         if let Some(mut upload) = upload.filter(|_| continues) {
             upload.recipient.quiet = upload.recipient.quiet.max(quiet);
@@ -275,16 +449,22 @@ impl Graphics {
             id: control.number(b'i')?,
             number: control.number(b'I')?,
             placement: 0,
+            frame: 0,
             quiet,
         };
         Ok(match action.unwrap_or(b't') {
-            action @ (b't' | b'T' | b'q') => {
-                let request = match action {
-                    b'T' => Some(Request::parse(&control)?),
-                    _ => None,
+            action @ (b't' | b'T' | b'q' | b'f') => {
+                let purpose = match action {
+                    b'T' => {
+                        let request = Request::parse(&control)?;
+                        recipient.placement = request.id;
+                        Purpose::Display(request)
+                    }
+                    b'f' => Purpose::Frame(parse_drawing(&control)?),
+                    b'q' => Purpose::Query,
+                    _ => Purpose::Keep,
                 };
-                recipient.placement = request.map_or(0, |request| request.id);
-                let mut upload = Upload::new(&control, recipient, action == b'q', request)?;
+                let mut upload = Upload::new(&control, recipient, purpose)?;
                 upload.add(payload);
                 self.proceed(upload, more, canvas, now)
             }
@@ -292,19 +472,48 @@ impl Graphics {
                 let request = Request::parse(&control)?;
                 recipient.placement = request.id;
                 let image = self.find(recipient.id, recipient.number);
-                let result = image
-                    .ok_or(Failure {
-                        code: "ENOENT",
-                        message: "no such image",
-                    })
-                    .and_then(|index| {
-                        recipient.id = self.images[index].id;
-                        self.place(index, request, canvas)
-                    });
+                let result = image.ok_or(NO_IMAGE).and_then(|index| {
+                    recipient.id = self.images[index].id;
+                    self.place(index, request, canvas)
+                });
                 Outcome {
                     reply: recipient.reply(result.map(|_| ())),
                     covered: result.unwrap_or_default(),
                 }
+            }
+            b'a' => {
+                let mut controls = parse_controls(&control)?;
+                let result = match self.find(recipient.id, recipient.number) {
+                    Some(index) => {
+                        let film = &mut self.images[index].film;
+                        // Each other frame has to be copied to the GPU.
+                        if controls.show > 0 && !film.shows(controls.show) {
+                            if self.allowance.is_used_up(now) {
+                                controls.show = 0;
+                            } else {
+                                self.allowance.spend(film.pixel_bytes());
+                            }
+                        }
+                        film.control(&controls);
+                        // Nobody waits for a reply, as with deleting.
+                        return Ok(Outcome::default());
+                    }
+                    None => Err(NO_IMAGE),
+                };
+                recipient.reply(result).into()
+            }
+            b'c' => {
+                let patch = parse_patch(&control)?;
+                let image = self.find(recipient.id, recipient.number);
+                let result = image.ok_or(NO_IMAGE).and_then(|index| {
+                    if self.allowance.is_used_up(now) {
+                        return Err(TOO_MUCH_WORK);
+                    }
+                    let film = &mut self.images[index].film;
+                    self.allowance.spend(film.frame_bytes());
+                    film.compose(&patch)
+                });
+                recipient.reply(result).into()
             }
             b'd' => {
                 self.delete(&control, canvas)?;
@@ -316,6 +525,30 @@ impl Graphics {
         })
     }
 
+    /// Tells which of the keys of a command would have an effect, without doing anything.
+    fn report_features(
+        control: &Control<'_>,
+        action: u8,
+        quiet: u32,
+    ) -> Result<Option<String>, Malformed> {
+        let id = control.number(b'i')?;
+        if id == 0 || quiet >= 1 {
+            return Ok(None);
+        }
+        let mut reply = format!("\x1b_Gi={id}");
+        if b"tTpqdfac".contains(&action) {
+            reply.push_str(",e=");
+            reply.push(char::from(action));
+            for (key, value) in control.pairs() {
+                if is_supported(action, key, value) {
+                    reply.push_str(&format!(",{}={value}", char::from(key)));
+                }
+            }
+        }
+        reply.push_str(";OK\x1b\\");
+        Ok(Some(reply))
+    }
+
     /// Waits for more data or finishes an upload.
     fn proceed(&mut self, upload: Upload, more: bool, canvas: &Canvas, now: Instant) -> Outcome {
         if more {
@@ -324,13 +557,13 @@ impl Graphics {
         }
         let Upload {
             mut recipient,
-            query,
-            request,
+            purpose,
             encoding,
             data,
         } = upload;
+        let admitted = encoding.as_ref().is_ok_and(|encoding| encoding.expands());
         let result = encoding.and_then(|encoding| {
-            if encoding.expands() && self.allowance.is_used_up(now) {
+            if admitted && self.allowance.is_used_up(now) {
                 return Err(TOO_MUCH_WORK);
             }
             let mut work = 0;
@@ -339,32 +572,93 @@ impl Graphics {
             pixels
         });
         let result = result.and_then(|pixels| {
-            if query {
+            if let Purpose::Query = purpose {
+                return Ok(None);
+            }
+            if let Purpose::Frame(drawing) = purpose {
+                recipient.frame = self.draw_frame(&recipient, pixels, &drawing, admitted, now)?;
                 return Ok(None);
             }
             if recipient.number != 0 {
                 recipient.id = self.free_id();
             }
-            self.last_key += 1;
             self.insert(Image {
-                key: self.last_key,
+                key: new_key(),
                 id: recipient.id,
                 number: recipient.number,
-                pixels,
+                film: Film::new(pixels),
             });
-            match request {
-                Some(request) => {
+            match purpose {
+                Purpose::Display(request) => {
                     let result = self.place(self.images.len() - 1, request, canvas);
                     self.sweep();
                     result
                 }
-                None => Ok(None),
+                _ => Ok(None),
             }
         });
         Outcome {
             reply: recipient.reply(result.map(|_| ())),
             covered: result.unwrap_or_default(),
         }
+    }
+
+    /// Adds or changes a frame of an image. Returns its number. If it was `admitted`, it is not
+    /// asked again whether there is too much to do: that would waste the work done for it.
+    fn draw_frame(
+        &mut self,
+        recipient: &Recipient,
+        pixels: Pixels,
+        drawing: &Drawing,
+        admitted: bool,
+        now: Instant,
+    ) -> Result<u32, Failure> {
+        let index = self.find(recipient.id, recipient.number).ok_or(NO_IMAGE)?;
+        let image = &mut self.images[index];
+        let (key, size) = (image.key, image.film.frame_bytes());
+        let adds = image.film.adds(drawing.frame);
+        if adds && image.film.is_full() {
+            return Err(NO_SPACE);
+        }
+        // A few bytes can change a large frame.
+        let copied = image.film.pixel_bytes().saturating_sub(pixels.rgba.len()) / COPY_SPEED;
+        if copied > 0 && !admitted && self.allowance.is_used_up(now) {
+            return Err(TOO_MUCH_WORK);
+        }
+        self.allowance.spend(copied);
+        if !adds {
+            return image.film.draw(pixels, drawing);
+        }
+        self.make_room_for_frame(key, size)?;
+        // Other images may be gone now.
+        let index = self.find(recipient.id, recipient.number).ok_or(NO_IMAGE)?;
+        self.images[index].film.draw(pixels, drawing)
+    }
+
+    /// Removes animations that are not displayed until there is room for another frame of the
+    /// image `key`.
+    fn make_room_for_frame(&mut self, key: u64, size: usize) -> Result<(), Failure> {
+        let total = |images: &[Image]| -> usize {
+            images.iter().map(|image| image.film.extra_bytes()).sum()
+        };
+        let mut excess = (total(&self.images) + size).saturating_sub(MAX_FRAMES_TOTAL);
+        if excess == 0 {
+            return Ok(());
+        }
+        let used = self.used();
+        let mut removed = HashSet::new();
+        for image in &self.images {
+            let bytes = image.film.extra_bytes();
+            if excess > 0 && bytes > 0 && image.key != key && !used.contains(&image.key) {
+                excess = excess.saturating_sub(bytes);
+                removed.insert(image.key);
+            }
+        }
+        if excess > 0 {
+            return Err(NO_SPACE);
+        }
+        self.images.retain(|image| !removed.contains(&image.key));
+        Ok(())
     }
 
     /// Index of the image with this id, or of the newest one with this number.
@@ -388,8 +682,21 @@ impl Graphics {
         let image = &self.images[index];
         if image.id == 0 {
             request.id = 0;
+            if request.is_virtual {
+                return Err(Failure::invalid("placeholders need an image with an id"));
+            }
         }
-        let placement = Placement::new(image.key, &image.pixels, request, canvas)?;
+        let placement = Placement::new(image.key, &image.shown().pixels, request, canvas)?;
+        if request.is_virtual {
+            let key = image.key;
+            self.virtuals
+                .retain(|old| old.image != key || old.id() != request.id);
+            if self.virtuals.len() == MAX_PLACEMENTS {
+                self.virtuals.remove(0);
+            }
+            self.virtuals.push(placement);
+            return Ok(None);
+        }
         if request.id != 0 {
             let key = image.key;
             self.placements[usize::from(canvas.alternate)]
@@ -397,6 +704,15 @@ impl Graphics {
         }
         let covered = (placement.cols, placement.rows);
         let placements = &mut self.placements[usize::from(canvas.alternate)];
+        if image.is_nameless() && image.shown().pixels.opaque {
+            // The frames of a video: nothing can bring back what is below.
+            let images = &self.images;
+            placements.retain(|old| {
+                let is_old = |image: &&Image| image.key == old.image;
+                !(old.covers_the_same(&placement)
+                    && images.iter().find(is_old).is_some_and(Image::is_nameless))
+            });
+        }
         if placements.len() == MAX_PLACEMENTS {
             placements.remove(0);
         }
@@ -415,6 +731,19 @@ impl Graphics {
         let col = (x as usize).checked_sub(1);
         let line = u64::from(y).checked_sub(1).map(|row| canvas.top + row);
         let at = canvas.cursor;
+
+        if what.eq_ignore_ascii_case(&b'f') {
+            if let Some(index) = self.find(id, number) {
+                self.images[index].film.remove(control.number(b'r')?);
+            }
+            return Ok(());
+        }
+
+        let name = if what.eq_ignore_ascii_case(&b'r') {
+            0
+        } else {
+            name
+        };
 
         // Images that are meant themselves, also if they are not displayed.
         let images: HashSet<u64> = match what.to_ascii_lowercase() {
@@ -436,10 +765,7 @@ impl Graphics {
         let chosen = |placement: &Placement| match what.to_ascii_lowercase() {
             // Also below the screen, where a smaller window left them.
             b'a' => placement.end() > canvas.top,
-            b'i' | b'n' => {
-                images.contains(&placement.image) && (name == 0 || placement.id() == name)
-            }
-            b'r' => images.contains(&placement.image),
+            b'i' | b'n' | b'r' => chosen_by_name(placement, &images, name),
             b'c' => {
                 placement.covers_col(at.col) && placement.covers_line(canvas.top + at.row as u64)
             }
@@ -465,6 +791,15 @@ impl Graphics {
             }
             !chosen
         });
+        if matches!(what.to_ascii_lowercase(), b'i' | b'n' | b'r') {
+            self.virtuals.retain(|placement| {
+                let chosen = chosen_by_name(placement, &images, name);
+                if chosen {
+                    unused.insert(placement.image);
+                }
+                !chosen
+            });
+        }
         if what.is_ascii_uppercase() {
             let used = self.used();
             self.images
@@ -487,12 +822,12 @@ impl Graphics {
     fn sweep(&mut self) {
         let used = self.used();
         self.images
-            .retain(|image| image.id != 0 || image.number != 0 || used.contains(&image.key));
+            .retain(|image| !image.is_nameless() || used.contains(&image.key));
     }
 
     /// Keys of the images that are displayed somewhere.
     fn used(&self) -> HashSet<u64> {
-        let placements = self.placements.iter().flatten();
+        let placements = self.placements.iter().flatten().chain(&self.virtuals);
         placements.map(|placement| placement.image).collect()
     }
 
@@ -506,8 +841,7 @@ impl Graphics {
         }
     }
 
-    /// Adds an image and replaces one with the same id. If there are too many, removes old
-    /// ones, first those that are not displayed.
+    /// Adds an image and replaces one with the same id.
     fn insert(&mut self, image: Image) {
         if image.id != 0
             && let Some(old) = self.find(image.id, 0)
@@ -515,15 +849,24 @@ impl Graphics {
             let old = self.images.remove(old);
             self.forget(&HashSet::from([old.key]));
         }
+        let key = image.key;
         self.images.push(image);
-        let sizes = self.images.iter().map(|image| image.pixels.rgba.len());
+        self.trim(key);
+    }
+
+    /// If there are too many images, removes old ones, first those that are not displayed, but
+    /// never the one with the key `new`.
+    fn trim(&mut self, new: u64) {
+        let sizes = self.images.iter().map(Image::bytes);
         let (mut count, mut total) = (self.images.len(), sizes.sum::<usize>());
         if count <= MAX_IMAGES && total <= MAX_TOTAL {
             return;
         }
         let used = self.used();
-        let (shown, hidden): (Vec<_>, Vec<_>) = self.images[..count - 1]
+        let (shown, hidden): (Vec<_>, Vec<_>) = self
+            .images
             .iter()
+            .filter(|image| image.key != new)
             .partition(|image| used.contains(&image.key));
         let mut removed = HashSet::new();
         for image in hidden.into_iter().chain(shown) {
@@ -531,7 +874,7 @@ impl Graphics {
                 break;
             }
             count -= 1;
-            total -= image.pixels.rgba.len();
+            total -= image.bytes();
             removed.insert(image.key);
         }
         self.images.retain(|image| !removed.contains(&image.key));
@@ -540,7 +883,8 @@ impl Graphics {
 
     /// Removes the placements of images that are gone.
     fn forget(&mut self, images: &HashSet<u64>) {
-        for placements in &mut self.placements {
+        let all = self.placements.iter_mut().chain([&mut self.virtuals]);
+        for placements in all {
             placements.retain(|placement| !images.contains(&placement.image));
         }
     }
@@ -550,6 +894,7 @@ impl Graphics {
     pub fn clear(&mut self) {
         self.images.clear();
         self.placements = Default::default();
+        self.virtuals.clear();
         self.upload = None;
     }
 
@@ -637,31 +982,69 @@ impl Graphics {
         }
     }
 
-    /// What is displayed in `lines`, in no particular order.
+    /// What is displayed in `lines`, in no particular order. `cell` is the size of a cell in
+    /// pixels.
     pub fn pictures(
         &self,
         alternate: bool,
         lines: Range<u64>,
+        cell: (u32, u32),
     ) -> impl Iterator<Item = Picture<'_>> {
         let placements = self.placements[usize::from(alternate)].iter();
         placements
             .filter(move |placement| placement.line < lines.end && placement.end() > lines.start)
             .filter_map(move |placement| {
-                let image = self
-                    .images
-                    .iter()
-                    .find(|image| image.key == placement.image)?;
-                let first = placement.line as i64 - lines.start as i64;
-                Some(Picture {
-                    image,
-                    row: first as isize - placement.kept.start as isize,
-                    col: placement.left(),
-                    cols: placement.cols,
-                    rows: placement.rows,
-                    kept: placement.kept.clone(),
-                    z: placement.z(),
-                })
+                let mut images = self.images.iter();
+                let image = images.find(|image| image.key == placement.image)?;
+                Some(placement.picture(image, lines.start, cell))
             })
+    }
+
+    /// Whether an image shows several frames in turn.
+    pub fn is_animated(&self) -> bool {
+        self.images.iter().any(|image| image.film.is_animated())
+    }
+
+    /// Goes on with the animations of the images with these keys. Returns whether something
+    /// looks different, and when the next frame is due.
+    pub fn advance(&mut self, visible: &HashSet<u64>, now: Instant) -> (bool, Option<Instant>) {
+        // Many images together may be too much for the computer, even if each alone is not.
+        if let Some(rest) = self.resting_until.filter(|rest| now < *rest) {
+            return (false, Some(rest));
+        }
+        let (mut changed, mut next) = (0, None);
+        for image in &mut self.images {
+            if visible.contains(&image.key) {
+                let before = image.shown().key;
+                let due = image.film.advance(now);
+                if image.shown().key != before {
+                    changed += image.shown().pixels.rgba.len();
+                }
+                next = [next, due].into_iter().flatten().min();
+            }
+        }
+        let rest = now + film::display_time(changed);
+        self.resting_until = Some(rest);
+        (changed > 0, next.map(|next| next.max(rest)))
+    }
+
+    /// What placeholders can show, unless that is nothing.
+    pub fn virtuals(&self) -> Option<Virtuals<'_>> {
+        if self.virtuals.is_empty() {
+            return None;
+        }
+        let images = self.images.iter().map(|image| (image.key, image));
+        let images: HashMap<u64, &Image> = images.collect();
+        let mut placements = HashMap::new();
+        for placement in &self.virtuals {
+            if let Some(image) = images.get(&placement.image) {
+                // Zero stands for any, here the newest one.
+                for name in [0, placement.id()] {
+                    placements.insert((image.id, name), (*image, placement));
+                }
+            }
+        }
+        Some(Virtuals(placements))
     }
 
     #[cfg(test)]
@@ -673,6 +1056,43 @@ impl Graphics {
     #[cfg(test)]
     fn pending_bytes(&self) -> usize {
         self.upload.as_ref().map_or(0, |upload| upload.data.len())
+    }
+}
+
+/// Images and the virtual placements that placeholders can refer to, by id and placement id.
+pub struct Virtuals<'a>(HashMap<(u32, u32), (&'a Image, &'a Placement)>);
+
+impl<'a> Virtuals<'a> {
+    /// What the placeholders in row `row` of the view show.
+    pub fn show(
+        &self,
+        row: usize,
+        tiles: impl Iterator<Item = Tile>,
+        cell: (u32, u32),
+    ) -> Vec<Picture<'a>> {
+        // Neighbours that belong together are one picture.
+        let mut runs: Vec<(Tile, u32)> = Vec::new();
+        for tile in tiles {
+            if let Some((first, count)) = runs.last_mut()
+                && tile.at == first.at + *count as usize
+                && tile.col == first.col.saturating_add(*count)
+                && (tile.image, tile.placement, tile.row)
+                    == (first.image, first.placement, first.row)
+            {
+                *count += 1;
+            } else {
+                runs.push((tile, 1));
+            }
+        }
+        let show = |(tile, count): (Tile, u32)| {
+            let (image, placement) = *self.0.get(&(tile.image, tile.placement))?;
+            let cols = tile.col..tile.col.saturating_add(count).min(placement.cols);
+            if tile.row >= placement.rows || cols.is_empty() {
+                return None;
+            }
+            Some(placement.tiles(image, (row, tile.at), tile.row, cols, cell))
+        };
+        runs.into_iter().filter_map(show).collect()
     }
 }
 

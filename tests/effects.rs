@@ -9,6 +9,7 @@ use krt::geometry::{Curvature, Layout};
 use krt::render::{Glyphs, Gpu, Image, Moment, Offscreen, Overlay, Renderer, Scene};
 use krt::term::{Size, Terminal};
 use krt::theme::Theme;
+use krt::tube::Beam;
 
 fn level(value: f32) -> Level {
     Level::try_from(value).expect("valid level")
@@ -43,9 +44,18 @@ impl Screen {
         let mut terminal = Terminal::new(self.layout.size, 0, self.theme.reported_colors());
         terminal.feed(b"\x1b[?25l");
         terminal.feed(text.as_bytes());
+        self.draw_terminal(&terminal, Overlay::default(), moment)
+    }
+
+    fn draw_terminal(
+        &mut self,
+        terminal: &Terminal,
+        overlay: Overlay<'_>,
+        moment: &Moment,
+    ) -> Image {
         let scene = Scene::build(
-            &terminal,
-            Overlay::default(),
+            terminal,
+            overlay,
             &self.theme,
             &self.layout,
             &mut self.glyphs,
@@ -65,6 +75,71 @@ const FULL: &str = "\x1b[48;5;15m\x1b[2J";
 
 fn total(image: &Image) -> u64 {
     image.rgba.iter().map(|value| u64::from(*value)).sum()
+}
+
+#[test]
+fn the_mask_separates_the_colours() {
+    let masked = Effects {
+        mask: level(1.0),
+        ..Effects::NONE
+    };
+    let mut screen = Screen::new(masked);
+    screen.theme = Theme::new(&ScreenConfig {
+        mode: ScreenMode::Color,
+        ..ScreenConfig::default()
+    });
+    let image = screen.draw("\x1b[48;2;120;120;120m\x1b[2J", &Moment::default());
+    let (x, y) = (image.width / 2, image.height / 2);
+    let mut seen = [0; 3];
+    for x in x..x + 30 {
+        let pixel = image.pixel(x, y);
+        assert_eq!(pixel, image.pixel(x, y + 1), "stripes are vertical");
+        let bright: Vec<usize> = (0..3).filter(|channel| pixel[*channel] > 120).collect();
+        assert_eq!(bright.len(), 1, "{pixel:?}");
+        seen[bright[0]] += 1;
+    }
+    assert!(
+        seen.iter().all(|count| (6..=12).contains(count)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_collapsed_picture_is_a_bright_line() {
+    let mut screen = Screen::new(Effects {
+        curvature: level(0.3),
+        glow: level(0.5),
+        ..Effects::NONE
+    });
+    let usual = screen.draw("text", &Moment::default());
+    let beam = |width, height| Moment {
+        beam: Beam {
+            width,
+            height,
+            brightness: 1.5,
+        },
+        ..Moment::default()
+    };
+    let line = screen.draw("text", &beam(0.5, 0.02));
+    let (middle, height) = (line.width / 2, line.height);
+    assert!(line.pixel(middle, height / 2)[0] > 200);
+    assert_eq!(line.pixel(0, 0), usual.pixel(0, 0), "the frame stays");
+    for (x, y) in [(middle, height / 3), (middle / 3, height / 2), (middle, 0)] {
+        assert!(line.pixel(x, y)[0] < 20, "{x} {y}");
+    }
+    assert!(
+        screen.draw("text", &Moment::default()) == usual,
+        "nothing remains"
+    );
+    let nothing = screen.draw("text", &beam(0.0, 0.02));
+    assert!(
+        nothing
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|[r, ..]| *r < 20)
+    );
 }
 
 #[test]
@@ -396,6 +471,28 @@ fn nothing_is_transparent_by_default() {
 }
 
 #[test]
+fn images_are_opaque_and_go_through_the_effects() {
+    let data = krt::base64::encode(&[255, 255, 255]);
+    let text = format!("\x1b[4;9H\x1b_Ga=T,f=24,s=1,v=1,c=3,r=1;{data}\x1b\\");
+    let mut screen = with_opacity(Effects::NONE, 0.5);
+    let image = screen.draw(&text, &Moment::default());
+    let (x, y) = cell_centre(&screen, 3, 9);
+    assert_eq!(image.pixel(x, y), [255, 176, 0, 255]);
+
+    let effects = Effects {
+        glow: level(1.0),
+        ..Effects::NONE
+    };
+    let mut screen = Screen::new(effects);
+    let image = screen.draw(&text, &Moment::default());
+    let (x, y) = cell_centre(&screen, 4, 9);
+    assert!(
+        image.pixel(x, y - screen.layout.cell.1 / 3)[0] > 20,
+        "it glows"
+    );
+}
+
+#[test]
 fn old_text_glows_on_transparent_glass() {
     let effects = Effects {
         persistence: level(1.0),
@@ -420,4 +517,197 @@ fn shared_gpu() -> Gpu {
     static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
     GPU.get_or_init(|| Gpu::headless().expect("a Vulkan driver"))
         .clone()
+}
+
+/// Drawing only what changed must look the same as drawing everything.
+#[test]
+fn partial_drawing_is_invisible() {
+    let steps = [
+        "one\r\ntwo\r\nthree",
+        "one\r\ntwo!\r\nthree",
+        "one\r\ntwo!\r\nthree",
+        "one\r\ntw\r\nthree\x1b[8;1H\x1b[7mlast",
+        "\x1b[3;5H\x1b[41m red \x1b[m",
+        "",
+        "\x1b[1;1Htop\x1b[4;1H\x1b[4mline",
+        "\x1b[1;1Htop\x1b[4;1H\x1b[4mline",
+    ];
+    for (persistence, glow, curvature) in [
+        (0.0, 1.0, 0.3),
+        (1.0, 0.0, 0.0),
+        (0.6, 0.7, 0.0),
+        (0.5, 0.5, 1.0),
+    ] {
+        let effects = Effects {
+            persistence: level(persistence),
+            glow: level(glow),
+            curvature: level(curvature),
+            scanlines: level(0.5),
+            vignette: level(0.5),
+            mask: level(0.5),
+            ..Effects::NONE
+        };
+        let (mut partial, mut whole) = (Screen::new(effects), Screen::new(effects));
+        for (index, text) in steps.into_iter().enumerate() {
+            for (step, afterglow) in [
+                Afterglow::Fade(Duration::ZERO),
+                // Some changes are gone before others.
+                Afterglow::Fade(Duration::from_millis(33)),
+                Afterglow::Fade(Duration::from_millis(250)),
+                Afterglow::Clear,
+            ]
+            .into_iter()
+            // The afterglow of some changes lasts until after the next one.
+            .take(if index % 5 == 4 { 4 } else { 3 })
+            .enumerate()
+            {
+                let moment = Moment {
+                    seconds: 0.0,
+                    afterglow,
+                    ..Moment::default()
+                };
+                let partial = partial.draw(text, &moment);
+                // That makes everything count as changed.
+                whole.glyphs.clear();
+                let whole = whole.draw(text, &moment);
+                let differs = partial
+                    .rgba
+                    .iter()
+                    .zip(&whole.rgba)
+                    .position(|(a, b)| a != b);
+                let row = differs.map(|at| at as u32 / 4 / partial.width);
+                assert_eq!(row, None, "{persistence} {glow}: picture {index}.{step}");
+            }
+        }
+    }
+}
+
+fn resize(screen: &mut Screen, size: (u32, u32)) {
+    screen.renderer.resize(size);
+    screen.target = Offscreen::new(&screen.gpu, size);
+    screen.layout = Layout::new(size, screen.layout.cell, screen.layout.cell.0);
+}
+
+#[test]
+fn resizing_keeps_the_picture() {
+    let effects = Effects::default();
+    let mut screen = Screen::new(effects);
+    let (width, height) = screen.layout.surface;
+    let picture = screen.draw("hello", &Moment::default());
+    // Back again before anything is drawn.
+    resize(&mut screen, (width + 50, height + 50));
+    resize(&mut screen, (width, height));
+    assert!(screen.draw("hello", &Moment::default()) == picture);
+    // All cells stay where they are.
+    for more in 1..4 {
+        resize(&mut screen, (width + more, height));
+        let mut fresh = Screen::new(effects);
+        resize(&mut fresh, (width + more, height));
+        let expected = fresh.draw("hello", &Moment::default());
+        assert!(
+            screen.draw("hello", &Moment::default()) == expected,
+            "{more}"
+        );
+    }
+}
+
+/// Any combination of effects and changes looks as if everything was drawn again.
+#[test]
+fn partial_drawing_is_invisible_in_many_cases() {
+    // Xorshift, the same every time.
+    let mut seed = 12345_u32;
+    let mut random = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    let image = krt::base64::encode(&[255, 9, 255, 0, 200, 3]);
+    for case in 0..40 {
+        let mut some = || level(random(5) as f32 / 4.0);
+        let effects = Effects {
+            persistence: some(),
+            glow: some(),
+            curvature: some(),
+            scanlines: some(),
+            vignette: some(),
+            mask: some(),
+            ..Effects::NONE
+        };
+        if effects == Effects::NONE {
+            continue;
+        }
+        let opacity = [1.0, 1.0, 0.5, 0.0][random(4) as usize];
+        // Tall ones bend rows much further.
+        let size = (100 + random(200), 60 + random(900));
+        let [mut partial, mut full] = [(); 2].map(|()| {
+            let mut screen = with_opacity(effects, opacity);
+            resize(&mut screen, size);
+            screen
+        });
+        let life = krt::frame::glow_time(effects.persistence);
+        let mut left = Duration::ZERO;
+        let colors = partial.theme.reported_colors();
+        // The same one all the time, so that images stay the same too.
+        let mut terminal = Terminal::new(partial.layout.size, 0, colors);
+        terminal.feed(b"\x1b[?25l");
+        let mut bar = "";
+        for step in 0..12 {
+            let changes = step == 0 || random(3) > 0;
+            if changes {
+                let (row, col) = (1 + random(40), 1 + random(18));
+                let mut text = format!("\x1b[{row};{col}H");
+                match random(7) {
+                    0 => text += "\x1b[2J",
+                    6 => bar = ["", "bar", "another"][random(3) as usize],
+                    1 => text += &format!("\x1b[48;5;{}m  x\x1b[m", random(256)),
+                    2 => {
+                        let z = [-1, 1, -2_000_000_000][random(3) as usize];
+                        text += &format!("\x1b_Ga=T,f=24,s=2,v=1,c=3,r=2,z={z};{image}\x1b\\");
+                    }
+                    3 => text += "\x1b[4;9mg\u{301}j\x1b[m",
+                    _ => text += &format!("w{step}"),
+                }
+                terminal.feed(text.as_bytes());
+            }
+            let elapsed = Duration::from_millis([0, 16, 33, 90, 400][random(5) as usize]);
+            let elapsed = if left.is_zero() {
+                Duration::ZERO
+            } else {
+                elapsed
+            };
+            left = if changes {
+                life
+            } else {
+                left.saturating_sub(elapsed)
+            };
+            let moment = Moment {
+                afterglow: if left.is_zero() {
+                    Afterglow::Clear
+                } else {
+                    Afterglow::Fade(elapsed)
+                },
+                beam: if random(8) == 0 {
+                    Beam {
+                        height: 0.5,
+                        ..Beam::FULL
+                    }
+                } else {
+                    Beam::FULL
+                },
+                ..Moment::default()
+            };
+            let overlay = Overlay {
+                bar,
+                ..Overlay::default()
+            };
+            let picture = partial.draw_terminal(&terminal, overlay, &moment);
+            full.glyphs.clear();
+            let same = picture == full.draw_terminal(&terminal, overlay, &moment);
+            assert!(
+                same,
+                "case {case}, step {step}: {size:?}, {opacity}, {effects:?}"
+            );
+        }
+    }
 }

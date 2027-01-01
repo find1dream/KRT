@@ -44,11 +44,13 @@ fn main() -> anyhow::Result<()> {
         gpu.clone(),
         Offscreen::FORMAT,
         surface,
-        config.active_effects(),
+        config.active_effects(false),
     );
     let overlay = Overlay {
         focused: true,
         preedit: "",
+        bar: "",
+        link: None,
     };
     loop {
         let scene = Scene::build(&terminal, overlay, &theme, &layout, &mut glyphs);

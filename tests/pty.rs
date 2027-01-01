@@ -78,7 +78,7 @@ fn input_and_queries_are_answered() {
 #[test]
 fn resize_reaches_the_program() {
     let mut session = start("read _; stty size");
-    session.resize(Size::new(90, 20));
+    session.fit(Size::new(90, 20), (0, 0));
     session.write(b"\n".to_vec());
     finish(&mut session);
     assert!(session.terminal.screen_text().ends_with("20 90"));
@@ -99,7 +99,13 @@ fn endless_output_respects_the_budget() {
 fn input_nobody_reads_is_refused_not_blocking() {
     let session = start("stty raw; sleep 30");
     let chunk = vec![b'x'; 1 << 20];
-    let pty = Pty::spawn(&command("stty raw; sleep 30"), Size::new(80, 24), || {}).unwrap();
+    let pty = Pty::spawn(
+        &command("stty raw; sleep 30"),
+        Size::new(80, 24),
+        (0, 0),
+        || {},
+    )
+    .unwrap();
     let refused = (0..64).any(|_| matches!(pty.write(chunk.clone()), Err(PtyError::InputFull(_))));
     assert!(refused);
     drop(session);
@@ -107,18 +113,29 @@ fn input_nobody_reads_is_refused_not_blocking() {
 
 #[test]
 fn notifications_are_coalesced() {
+    let marker = std::env::temp_dir().join(format!("krt-notify-{}", std::process::id()));
     let count = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&count);
     let notify = move || {
         counter.fetch_add(1, Ordering::SeqCst);
     };
     let pty = Pty::spawn(
-        &command("seq 1 3; sleep 0.2; seq 1 3"),
+        &command(&format!(
+            "seq 1 3; sleep 0.2; seq 1 3; : > {}",
+            marker.display()
+        )),
         Size::new(80, 24),
+        (0, 0),
         notify,
     )
     .unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::remove_file(&marker);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(pty.next_event(Duration::ZERO).is_some());
 }
@@ -149,7 +166,7 @@ fn missing_program_is_an_error() {
         argv: vec!["/nonexistent/shell".into()],
         directory: None,
     };
-    let error = Pty::spawn(&command, Size::new(80, 24), || {})
+    let error = Pty::spawn(&command, Size::new(80, 24), (0, 0), || {})
         .err()
         .unwrap();
     assert!(error.to_string().contains("/nonexistent/shell"), "{error}");
@@ -206,6 +223,7 @@ fn every_batch_of_events_is_announced() {
     let pty = Pty::spawn(
         &command("printf a; read _; printf b; read _"),
         Size::new(80, 24),
+        (0, 0),
         notify,
     )
     .unwrap();
@@ -240,7 +258,7 @@ fn a_missing_directory_is_an_error() {
         argv: vec!["true".into()],
         directory: Some("/no/such/directory".into()),
     };
-    let Err(error) = Pty::spawn(&command, Size::new(80, 24), || {}) else {
+    let Err(error) = Pty::spawn(&command, Size::new(80, 24), (0, 0), || {}) else {
         panic!("started somewhere else");
     };
     assert!(error.to_string().contains("/no/such/directory"), "{error}");
@@ -256,4 +274,26 @@ fn programs_see_the_size_in_pixels() {
     finish(&mut session);
     let text = session.terminal.screen_text();
     assert!(text.contains("<20 90 990 420>"), "{text}");
+}
+
+/// Programs ask for it at once to scale images.
+#[test]
+fn the_size_in_pixels_is_known_from_the_start() {
+    let script =
+        r#"perl -e 'ioctl(STDIN, 0x5413, $w = ""); print "<", join(" ", unpack("S4", $w)), ">"'; "#
+            .to_owned()
+            + "printf '\\033[14t'; stty raw -echo min 0 time 20; dd bs=1 count=14 2>/dev/null | tail -c +2;";
+    let mut session = Session::with_cell(
+        &command(&script),
+        Size::new(80, 24),
+        (9, 18),
+        1000,
+        COLORS,
+        || {},
+    )
+    .expect("the shell starts");
+    finish(&mut session);
+    let text = session.terminal.screen_text();
+    assert!(text.contains("<24 80 720 432>"), "{text}");
+    assert!(session.terminal.screen_text().contains("[4;432;720t"));
 }

@@ -41,6 +41,10 @@ fn main() -> ExitCode {
 
 fn run(options: Options) -> anyhow::Result<()> {
     let config = Config::load(options.config.as_deref()).context("invalid configuration")?;
-    krt::app::run(config, options.command)?;
+    krt::app::run(
+        config,
+        Config::path(options.config.as_deref()),
+        options.command,
+    )?;
     Ok(())
 }

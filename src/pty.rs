@@ -82,6 +82,7 @@ impl Pty {
     pub fn spawn(
         command: &Command,
         size: Size,
+        cell: (u32, u32),
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, PtyError> {
         // The library would silently start in the home directory.
@@ -91,7 +92,7 @@ impl Pty {
             return Err(PtyError::Directory(directory.clone()));
         }
         let pair = native_pty_system()
-            .openpty(pty_size(size, (0, 0)))
+            .openpty(pty_size(size, cell))
             .map_err(|error| PtyError::Open(error.into()))?;
 
         let argv = if command.argv.is_empty() {

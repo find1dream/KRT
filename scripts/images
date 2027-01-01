@@ -17,3 +17,12 @@ draw violet mono '#c58cff'
 draw color-amber color amber
 draw color-green color green
 draw color-white color white
+
+machine() { # NAME
+    printf 'machine = "%s"\n[window]\ncolumns = 64\nrows = 23\n[font]\nsize = 28\n' "$1" > /tmp/image.toml
+    "${CARGO_TARGET_DIR:-target}/debug/examples/screenshot" /tmp/image.toml < assets/demo.txt > /tmp/image.ppm
+    convert /tmp/image.ppm "image/machine-$1.png"
+}
+for name in ibm3278 ibm5153 vt100 vt220 apple2 trinitron; do
+    machine $name
+done

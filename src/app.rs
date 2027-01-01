@@ -1,6 +1,8 @@
 //! The window: connects the window system, the session and the renderer.
 
 use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,22 +13,26 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{self, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::banner::{self, Banner};
+use crate::bar::{self, Bar};
 use crate::clipboard::{self, Board, Clipboard};
-use crate::config::{Config, FontSize};
+use crate::config::{Config, ConfigError, Effects, FontConfig, FontSize, PowerSaving};
 use crate::font::{FontError, Fonts};
 use crate::frame::{FrameClock, Wake};
 use crate::geometry::{Curvature, Layout};
 use crate::input::ime::Composer;
 use crate::input::keyboard::{Key, Shortcut, Special, latin_key};
 use crate::input::{Modifiers, mouse, paste};
+use crate::open;
 use crate::pty::{Command, PtyError};
 use crate::render::{self, Glyphs, Gpu, Moment, Overlay, RenderError, Renderer, Scene};
 use crate::session::{Progress, Session};
-use crate::term::{Anchor, Event, MouseMode, Point, SelectionKind, Size};
+use crate::term::{Anchor, Event, MouseMode, Point, Seek, SelectionKind, Size};
 use crate::theme::Theme;
+use crate::tube::Tube;
+use crate::watch;
 
 /// Time for program output per turn of the event loop, so that input is never starved.
 const OUTPUT_BUDGET: Duration = Duration::from_millis(8);
@@ -39,6 +45,8 @@ const MAX_GPU_FAILURES: u32 = 5;
 /// Time between attempts to draw to a window that cannot be drawn to.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Time for searching between looking for events. Long texts need several of these.
+const SEARCH_BUDGET: Duration = Duration::from_millis(5);
 const ZOOM_STEP: f32 = 2.0;
 
 #[derive(Debug, thiserror::Error)]
@@ -60,15 +68,25 @@ pub enum AppError {
 }
 
 /// Messages from other threads.
-#[derive(Debug)]
 enum Message {
     /// The program wrote something or exited.
     Output,
     /// Glyphs from system fonts are ready.
     Glyphs,
-    Paste(String),
+    /// For the bar for searching with this number, or for the program.
+    Paste(String, Option<u64>),
+    /// The configuration file was written.
+    Config(Box<Result<NewConfig, String>>),
+    /// Whether the computer runs on its battery.
+    Power(bool),
     /// The connection to the GPU with this number does not work any more.
     GpuLost(u64),
+}
+
+/// Read from the file, with the fonts if other ones are needed.
+struct NewConfig {
+    config: Config,
+    fonts: Option<Fonts>,
 }
 
 /// Sends messages to the event loop, which is created after the threads are started.
@@ -85,8 +103,13 @@ impl Mailbox {
     }
 }
 
-/// Runs the terminal until the program exits or the window is closed.
-pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
+/// Runs the terminal until the program exits or the window is closed. The configuration is
+/// read again when the file changes.
+pub fn run(
+    config: Config,
+    config_path: Option<PathBuf>,
+    mut command: Command,
+) -> Result<(), AppError> {
     // Someone who runs a specific command wants to see that.
     let with_banner = config.banner && command.argv.is_empty();
     if command.argv.is_empty() {
@@ -96,24 +119,23 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
     let mailbox = Mailbox::default();
 
     // Everything that can fail because of the configuration comes before the window.
-    let notify = mailbox.clone();
-    let fonts = Fonts::new(&config.font, config.font.size.get(), move || {
-        notify.send(Message::Glyphs);
-    })?;
+    let fonts = load_fonts(&config.font, &mailbox)?;
     let size = Size::new(
         usize::from(config.window.columns),
         usize::from(config.window.rows),
     );
     let notify = mailbox.clone();
-    let session = Session::spawn(
+    let session = Session::with_cell(
         &command,
         size,
+        // Corrected once the scale of the monitor is known. Programs may ask before that.
+        fonts.metrics().cell,
         config.scrollback.get(),
         theme.reported_colors(),
         move || notify.send(Message::Output),
     )?;
     let deliver = mailbox.clone();
-    let clipboard = Clipboard::start(move |text| deliver.send(Message::Paste(text)))
+    let clipboard = Clipboard::start(move |text, bar| deliver.send(Message::Paste(text, bar)))
         .map_err(AppError::Clipboard)?;
 
     let event_loop = EventLoop::<Message>::with_user_event().build()?;
@@ -121,8 +143,11 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
     let _ = mailbox.0.set(event_loop.create_proxy());
 
     let mut app = App {
-        clock: FrameClock::new(&config.active_effects()).limited(config.power_saving),
+        clock: clock(&config, false),
         curvature: Curvature::new(config.effects.curvature),
+        on_battery: None,
+        title: String::new(),
+        config_error: None,
         font_size: config.font.size,
         config,
         theme,
@@ -144,6 +169,8 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
         failure: None,
         // Covers everything that happened before the event loop existed.
         output_waiting: true,
+        tube: Tube::on(),
+        bar: Bar::default(),
         banner: if with_banner {
             Banner::start(Instant::now())
         } else {
@@ -151,8 +178,23 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
         },
         started: Instant::now(),
     };
+    if let Some(path) = config_path {
+        app.watch_config(path);
+    }
+    app.watch_power();
     event_loop.run_app(&mut app)?;
     app.failure.map_or(Ok(()), Err)
+}
+
+fn load_fonts(config: &FontConfig, mailbox: &Mailbox) -> Result<Fonts, FontError> {
+    let notify = mailbox.clone();
+    Fonts::new(config, config.size.get(), move || {
+        notify.send(Message::Glyphs);
+    })
+}
+
+fn clock(config: &Config, on_battery: bool) -> FrameClock {
+    FrameClock::new(&config.active_effects(on_battery)).limited(config.saves_power(on_battery))
 }
 
 /// Window and GPU state, created once the event loop runs.
@@ -171,11 +213,13 @@ struct View {
 
 #[derive(Debug, Default)]
 struct Pointer {
+    /// In the window.
+    inside: bool,
     /// Cell under the pointer and whether it is in the right half.
     at: Point,
     right_half: bool,
     buttons: mouse::Buttons,
-    /// The user is selecting text.
+    /// Time and place, and how many there were in a row.
     last_click: Option<(Instant, Point, u8)>,
     /// Wheel movement that did not make up a whole line yet.
     wheel: mouse::Wheel,
@@ -183,6 +227,12 @@ struct Pointer {
 
 struct App {
     config: Config,
+    /// Why the file with the configuration was not used when it changed.
+    config_error: Option<String>,
+    /// Unknown unless something depends on it.
+    on_battery: Option<bool>,
+    /// Chosen by the program.
+    title: String,
     theme: Theme,
     session: Session,
     glyphs: Glyphs,
@@ -212,17 +262,153 @@ struct App {
     /// winit handles all messages before any input, so work done there could block input.
     output_waiting: bool,
     banner: Banner,
+    tube: Tube,
+    bar: Bar,
     started: Instant,
 }
 
 impl App {
+    // ----- Configuration -------------------------------------------------------------
+
+    fn watch_config(&self, path: PathBuf) {
+        let (mailbox, file) = (self.mailbox.clone(), path.clone());
+        let mut font = self.config.font.clone();
+        // In the thread that watches the file, as looking through all fonts takes time.
+        let mut read = move || -> Result<NewConfig, String> {
+            let config = Config::read(&file).map_err(|error| match &error {
+                ConfigError::Read { source, .. } => format!("{error}: {source}"),
+                ConfigError::Invalid { .. } => error.to_string(),
+            })?;
+            let mut fonts = None;
+            if config.font != font {
+                fonts =
+                    Some(load_fonts(&config.font, &mailbox).map_err(|error| error.to_string())?);
+                font = config.font.clone();
+            }
+            Ok(NewConfig { config, fonts })
+        };
+        let mailbox = self.mailbox.clone();
+        let changed = move || mailbox.send(Message::Config(Box::new(read())));
+        match watch::file(&path, changed) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                debug!("there is no configuration to watch");
+            }
+            Err(error) => warn!(%error, "changes of the configuration need a new window"),
+        }
+    }
+
+    /// Follows the power supply if something depends on it.
+    fn watch_power(&mut self) {
+        if self.on_battery.is_some() || self.config.power_saving != PowerSaving::OnBattery {
+            return;
+        }
+        // Only once, also if it fails.
+        self.on_battery = Some(false);
+        let mailbox = self.mailbox.clone();
+        if let Err(error) = watch::power(move |on| mailbox.send(Message::Power(on))) {
+            warn!(%error, "cannot tell whether the computer runs on its battery");
+        }
+    }
+
+    /// Takes over a configuration that changed. What only matters for new windows is ignored.
+    fn reconfigure(&mut self, new: Result<NewConfig, String>) {
+        let error = match new {
+            Ok(new) => {
+                if new.config != self.config || new.fonts.is_some() {
+                    self.adopt(new);
+                }
+                None
+            }
+            Err(error) => {
+                // It may quote the file, which does not belong into logs.
+                warn!("the new configuration has a mistake, see the title of the window");
+                Some(error)
+            }
+        };
+        self.config_error = error;
+        self.show_title();
+    }
+
+    fn adopt(&mut self, NewConfig { config, fonts }: NewConfig) {
+        if let Some(fonts) = fonts {
+            self.glyphs = Glyphs::new(fonts);
+            self.font_size = config.font.size;
+        }
+        self.theme = Theme::new(&config.screen);
+        self.session
+            .terminal
+            .set_colors(self.theme.reported_colors());
+        self.curvature = Curvature::new(config.effects.curvature);
+        self.config = config;
+        self.watch_power();
+        self.refresh();
+        info!("the configuration changed");
+    }
+
+    /// Prepares drawing with the current configuration.
+    fn refresh(&mut self) {
+        let on_battery = self.on_battery == Some(true);
+        self.clock = clock(&self.config, on_battery);
+        let Some(mut view) = self.view.take() else {
+            return;
+        };
+        let transparent = self.theme.opacity() < 1.0;
+        view.window.set_transparent(transparent);
+        view.window.set_blur(transparent);
+        let size = PhysicalSize::new(view.surface_config.width, view.surface_config.height);
+        match surface_config(&view.surface, &view.gpu, size, transparent) {
+            Ok(config) => {
+                view.surface_config = config;
+                view.surface
+                    .configure(&view.gpu.device, &view.surface_config);
+            }
+            Err(error) => error!(%error, "cannot prepare the window again"),
+        }
+        // Also empties the atlas, whose texture is new.
+        self.apply_scale(view.window.scale_factor());
+        view.renderer = Renderer::new(
+            view.gpu.clone(),
+            view.surface_config.format,
+            (view.surface_config.width, view.surface_config.height),
+            self.config.active_effects(on_battery),
+        );
+        self.view = Some(view);
+        self.relayout();
+    }
+
+    fn window_title(&self) -> String {
+        let title = if self.title.is_empty() {
+            "KRT"
+        } else {
+            &self.title
+        };
+        match &self.config_error {
+            // There is no better place where it would be seen and not be in the way.
+            Some(error) => {
+                // Window systems do not accept all characters, and the message may quote some.
+                let error: String = error.chars().filter(|c| !c.is_control()).collect();
+                format!("{error} - {title}")
+            }
+            None => title.to_owned(),
+        }
+    }
+
+    fn show_title(&self) {
+        if let Some(view) = &self.view {
+            view.window.set_title(&self.window_title());
+        }
+    }
+
+    // ----- Window and GPU ------------------------------------------------------------
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<View, AppError> {
         let start = Instant::now();
         // The scale of the monitor is not known yet.
         let (width, height) = self.wanted_surface(1.0).into();
         let transparent = self.theme.opacity() < 1.0;
         let attributes = Window::default_attributes()
-            .with_title("KRT")
+            .with_title(self.window_title())
             .with_name("krt", "krt")
             .with_transparent(transparent)
             // Only KDE listens to this; niri has window rules.
@@ -266,7 +452,7 @@ impl App {
                 gpu.clone(),
                 surface_config.format,
                 size,
-                self.config.active_effects(),
+                self.config.active_effects(self.on_battery == Some(true)),
             ),
             layout: self.layout_for(size),
             window,
@@ -371,10 +557,8 @@ impl App {
         for event in self.session.terminal.take_events() {
             match event {
                 Event::Title(title) => {
-                    if let Some(view) = &self.view {
-                        view.window
-                            .set_title(if title.is_empty() { "KRT" } else { &title });
-                    }
+                    self.title = title;
+                    self.show_title();
                 }
                 Event::SetClipboard { primary, data } => match clipboard::decode_base64(&data) {
                     Some(text) if primary => self.clipboard.copy(Board::Primary, text),
@@ -387,6 +571,8 @@ impl App {
     }
 
     fn draw(&mut self) {
+        // Output may have replaced it.
+        self.find_link();
         let Some(view) = &mut self.view else {
             return;
         };
@@ -401,6 +587,7 @@ impl App {
             // Wraps before f32 gets too coarse for 30 steps per second.
             seconds: (now - self.started).as_secs_f64().rem_euclid(3600.0) as f32,
             afterglow: self.clock.begin(now),
+            beam: self.tube.beam(now),
         };
         let (frame, suboptimal) = match view.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
@@ -441,9 +628,14 @@ impl App {
                 return;
             }
         };
+        let preedit = self.composer.preedit();
+        let (bar, composing_at) = self.bar.text(view.layout.size.cols(), preedit);
         let overlay = Overlay {
             focused: self.focused,
-            preedit: self.composer.preedit(),
+            // It is part of the bar if that is open.
+            preedit: if self.bar.is_searching() { "" } else { preedit },
+            bar: &bar,
+            link: self.bar.link().map(|link| link.span),
         };
         let banner = self
             .banner
@@ -468,6 +660,7 @@ impl App {
         let _ = view.gpu.device.poll(wgpu::PollType::Poll);
         if !view.gpu.has_failed() {
             self.gpu_failures = 0;
+            self.bar.was_shown();
         }
         if suboptimal {
             view.surface
@@ -475,7 +668,11 @@ impl App {
         }
 
         // Input methods show their candidates next to this.
-        let (x, y) = view.layout.cell_origin(self.session.terminal.cursor());
+        let cursor = match (scene.bar_row, composing_at) {
+            (Some(row), Some(col)) => Point { row, col },
+            _ => self.session.terminal.cursor(),
+        };
+        let (x, y) = view.layout.cell_origin(cursor);
         let (w, h) = (
             view.surface_config.width as f32,
             view.surface_config.height as f32,
@@ -527,6 +724,10 @@ impl App {
             self.shortcut(shortcut);
             return;
         }
+        if self.bar.is_searching() {
+            self.search_key(key);
+            return;
+        }
         let bytes = crate::input::keyboard::encode(key, self.modifiers, terminal.modes());
         self.type_bytes(bytes);
     }
@@ -549,7 +750,13 @@ impl App {
                     self.clipboard.copy(Board::Clipboard, text);
                 }
             }
-            Shortcut::Paste => self.clipboard.paste(Board::Clipboard),
+            Shortcut::Paste => self.ask_to_paste(Board::Clipboard),
+            Shortcut::Search => {
+                if self.bar.open_search() {
+                    terminal.clear_selection();
+                    self.clock.changed();
+                }
+            }
             Shortcut::PageUp => terminal.scroll_view(page),
             Shortcut::PageDown => terminal.scroll_view(-page),
             Shortcut::Top => terminal.scroll_view(isize::MAX),
@@ -560,6 +767,38 @@ impl App {
         }
     }
 
+    /// A key while the bar for searching is open.
+    fn search_key(&mut self, key: Key<'_>) {
+        let Modifiers { shift, alt, ctrl } = self.modifiers;
+        match key {
+            Key::Special(Special::Escape) => {
+                // The view and the match stay, for copying.
+                self.bar.close_search();
+                self.clock.changed();
+            }
+            Key::Special(Special::Enter) if shift => self.seek(Seek::Down),
+            Key::Special(Special::Enter | Special::Up) => self.seek(Seek::Up),
+            Key::Special(Special::Down) => self.seek(Seek::Down),
+            Key::Special(Special::Backspace) => {
+                self.bar.erase(&self.session.terminal);
+                self.clock.changed();
+            }
+            Key::Text(text) if !ctrl && !alt => self.search_for(text),
+            _ => {}
+        }
+    }
+
+    /// Adds to what is looked for.
+    fn search_for(&mut self, text: &str) {
+        self.bar.insert(text, &self.session.terminal);
+        self.clock.changed();
+    }
+
+    fn seek(&mut self, seek: Seek) {
+        self.bar.seek(seek, &self.session.terminal);
+        self.clock.changed();
+    }
+
     fn zoom(&mut self, size: FontSize) {
         self.font_size = size;
         if let Some(view) = &self.view {
@@ -568,7 +807,18 @@ impl App {
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    /// The text arrives later and then belongs to what was open when it was asked for.
+    fn ask_to_paste(&self, board: Board) {
+        self.clipboard.paste(board, self.bar.target());
+    }
+
+    fn paste(&mut self, text: &str, bar: Option<u64>) {
+        if bar.is_some() {
+            if self.bar.target() == bar {
+                self.search_for(text);
+            }
+            return;
+        }
         let bracketed = self.session.terminal.modes().bracketed_paste;
         self.type_bytes(paste::encode(text, bracketed));
     }
@@ -579,15 +829,21 @@ impl App {
             Ime::Preedit(text, _) => {
                 if !text.is_empty() {
                     self.skip_banner();
-                    // It is shown at the cursor.
-                    self.session.terminal.scroll_view(isize::MIN);
+                    if !self.bar.is_searching() {
+                        // It is shown at the cursor.
+                        self.session.terminal.scroll_view(isize::MIN);
+                    }
                 }
                 self.composer.set_preedit(text);
             }
             Ime::Commit(text) => {
                 self.skip_banner();
                 let bytes = self.composer.commit(&text);
-                self.type_bytes(bytes);
+                if self.bar.is_searching() {
+                    self.search_for(&text);
+                } else {
+                    self.type_bytes(bytes);
+                }
             }
             Ime::Disabled => self.composer.cancel(),
         }
@@ -640,6 +896,7 @@ impl App {
             let anchor = self.anchor();
             self.session.terminal.extend_selection(anchor);
         } else if moved {
+            self.find_link();
             let held = self.pointer.buttons.reported();
             if held.is_some() || self.program_wants_mouse() {
                 self.report_mouse(mouse::Action::Move(held));
@@ -667,12 +924,50 @@ impl App {
             return;
         }
         let reported = self.program_wants_mouse();
+        // Before the button counts as selecting text.
+        self.find_link();
         self.pointer.buttons.press(button, reported);
         match button {
             _ if reported => self.report_mouse(mouse::Action::Press(button)),
-            mouse::Button::Left => self.start_selection(),
-            mouse::Button::Middle => self.clipboard.paste(Board::Primary),
+            mouse::Button::Left => {
+                match self.bar.link() {
+                    Some(_) => {
+                        if let Some(address) = self.bar.visible_address() {
+                            open::open(address);
+                        }
+                        // Moving on does not select anything.
+                        self.pointer.buttons.release(button);
+                    }
+                    None => self.start_selection(),
+                }
+            }
+            mouse::Button::Middle => self.ask_to_paste(Board::Primary),
             mouse::Button::Right => {}
+        }
+    }
+
+    /// Looks for a link under the pointer.
+    fn find_link(&mut self) {
+        let wanted = self.modifiers.ctrl
+            && self.pointer.inside
+            && self.focused
+            && !self.pointer.buttons.selecting()
+            && !self.program_wants_mouse();
+        let link = if wanted {
+            self.session.terminal.link_at(self.pointer.at)
+        } else {
+            None
+        };
+        if !self.bar.set_link(link) {
+            return;
+        }
+        self.clock.changed();
+        if let Some(view) = &self.view {
+            view.window.set_cursor(if self.bar.link().is_some() {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            });
         }
     }
 
@@ -735,6 +1030,24 @@ impl App {
         }
     }
 
+    fn is_animated(&self) -> bool {
+        // Without any effect there is no tube.
+        self.config.animation
+            && !self.config.saves_power(self.on_battery == Some(true))
+            && self.config.effects != Effects::NONE
+    }
+
+    /// Ends the program, after the picture collapsed if it can be seen.
+    fn close(&mut self, event_loop: &ActiveEventLoop) {
+        let seen = self.view.as_ref().is_some_and(|view| view.visible);
+        if self.is_animated() && seen && !self.tube.is_closing() {
+            self.tube.close(Instant::now());
+        } else {
+            // Also if the user is not willing to wait for the animation.
+            event_loop.exit();
+        }
+    }
+
     /// Requests a frame if one is due and returns when to look again.
     fn schedule(&mut self, now: Instant) -> Option<Instant> {
         let terminal = &mut self.session.terminal;
@@ -747,21 +1060,42 @@ impl App {
             terminal.end_synchronized();
         }
         self.sync_since = None;
+        let view = self.view.as_ref().filter(|view| view.visible);
+        let retry_at = view.and_then(|view| view.retry_at);
+        let retry_at = retry_at.filter(|at| now < *at);
+        // Nothing moves while nobody can see it.
+        let next_picture = if view.is_some() && retry_at.is_none() {
+            terminal.animate(now)
+        } else {
+            None
+        };
         if terminal.take_dirty() {
             self.clock.changed();
         }
-        let view = self.view.as_ref().filter(|view| view.visible)?;
-        if let Some(at) = view.retry_at.filter(|at| now < *at) {
-            return Some(at);
+        let view = view?;
+        if retry_at.is_some() {
+            return retry_at;
         }
-        match self.clock.wake() {
-            Wake::Idle => None,
-            Wake::At(at) if now < at => Some(at),
-            Wake::At(_) | Wake::Now => {
-                view.window.request_redraw();
-                None
-            }
+        if let Some(until) = self.tube.until() {
+            view.window.request_redraw();
+            // Once it is over, the last picture of it is drawn as soon as the window is visible.
+            return Some(until).filter(|until| now < *until);
         }
+        let missing = view.renderer.retry_at();
+        if missing.is_some_and(|at| at <= now) {
+            self.clock.changed();
+        }
+        let draw_now = match self.clock.wake() {
+            Wake::Idle => false,
+            Wake::At(at) => at <= now,
+            Wake::Now => true,
+        };
+        if draw_now {
+            view.window.request_redraw();
+            return None;
+        }
+        let next = self.clock.next_look(next_picture);
+        next.into_iter().chain(missing).min()
     }
 }
 
@@ -776,6 +1110,9 @@ impl ApplicationHandler<Message> for App {
                 if self.banner.dismiss() {
                     // Its time starts when there is something to see.
                     self.banner = Banner::start(Instant::now());
+                }
+                if self.is_animated() {
+                    self.tube = Tube::open(Instant::now());
                 }
                 // In case the fonts were faster than the event loop.
                 self.mailbox.send(Message::Glyphs);
@@ -795,7 +1132,16 @@ impl ApplicationHandler<Message> for App {
                     self.clock.changed();
                 }
             }
-            Message::Paste(text) => self.paste(&text),
+            Message::Paste(text, bar) => self.paste(&text, bar),
+            Message::Config(config) => self.reconfigure(*config),
+            Message::Power(on_battery) => {
+                debug!(on_battery, "power supply");
+                let before = self.config.saves_power(self.on_battery == Some(true));
+                self.on_battery = Some(on_battery);
+                if self.config.saves_power(on_battery) != before {
+                    self.refresh();
+                }
+            }
             Message::GpuLost(number) => {
                 // Giving up a connection may report it as lost once more.
                 self.gpu_lost |= number == self.gpu_number;
@@ -805,7 +1151,10 @@ impl ApplicationHandler<Message> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::CloseRequested => self.close(event_loop),
+            WindowEvent::Destroyed => event_loop.exit(),
+            // The program is gone.
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) if self.tube.is_closing() => {}
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(size) => self.resized(size),
             WindowEvent::ScaleFactorChanged {
@@ -829,6 +1178,7 @@ impl ApplicationHandler<Message> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = convert_modifiers(modifiers.state());
+                self.find_link();
             }
             WindowEvent::KeyboardInput {
                 event,
@@ -836,7 +1186,14 @@ impl ApplicationHandler<Message> for App {
                 ..
             } if event.state == ElementState::Pressed => self.key_pressed(&event),
             WindowEvent::Ime(event) => self.compose(event),
-            WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer.inside = true;
+                self.pointer_moved(position);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer.inside = false;
+                self.find_link();
+            }
             WindowEvent::MouseInput { state, button, .. } => self.button(state, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
             _ => {}
@@ -844,10 +1201,26 @@ impl ApplicationHandler<Message> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if self.tube.is_closing() {
+            // Nothing else matters any more.
+            if self.tube.is_off(now) || self.gpu_lost {
+                event_loop.exit();
+                return;
+            }
+            if let Some(view) = &self.view {
+                view.window.request_redraw();
+            }
+            let until = self.tube.until();
+            event_loop.set_control_flow(until.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
+            return;
+        }
         let drained = self.session.deadline();
         let due = drained.is_some_and(|deadline| Instant::now() >= deadline);
         if (self.output_waiting || due) && !self.process_output() {
-            event_loop.exit();
+            self.close(event_loop);
+            // In case nothing else wakes it up.
+            self.mailbox.send(Message::Glyphs);
             return;
         }
         let now = Instant::now();
@@ -856,6 +1229,11 @@ impl ApplicationHandler<Message> for App {
         }
         if std::mem::take(&mut self.rescaled) {
             self.relayout();
+        }
+        let until = now + SEARCH_BUDGET;
+        let searching = self.bar.advance(&mut self.session.terminal, until);
+        if searching == bar::Progress::Done {
+            self.clock.changed();
         }
         let gpu_due = self.gpu_lost.then(|| self.gpu_opened + GPU_INTERVAL);
         if gpu_due.is_some_and(|due| now >= due) {
@@ -867,7 +1245,7 @@ impl ApplicationHandler<Message> for App {
             self.session.deadline(),
             self.banner.until(),
         ];
-        event_loop.set_control_flow(if self.output_waiting {
+        event_loop.set_control_flow(if self.output_waiting || searching == bar::Progress::More {
             ControlFlow::Poll
         } else {
             let next = wakeups.into_iter().flatten().min();
@@ -912,7 +1290,10 @@ fn surface_config(
         .into_iter()
         .find(|format| format.remove_srgb_suffix() != *format)
         .ok_or(RenderError::NoFormat)?;
+    // Copying to the window saves drawing what did not change, where that is possible.
+    let copy = capabilities.usages & wgpu::TextureUsages::COPY_DST;
     Ok(wgpu::SurfaceConfiguration {
+        usage: config.usage | copy,
         format,
         alpha_mode,
         present_mode: wgpu::PresentMode::AutoVsync,

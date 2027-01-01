@@ -90,17 +90,106 @@ pub enum ScreenMode {
     Color,
 }
 
+/// When to draw less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "PowerSavingValue")]
+pub enum PowerSaving {
+    Never,
+    Always,
+    OnBattery,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected true, false or \"battery\"")]
+enum PowerSavingValue {
+    Fixed(bool),
+    Name(String),
+}
+
+impl TryFrom<PowerSavingValue> for PowerSaving {
+    type Error = String;
+
+    fn try_from(value: PowerSavingValue) -> Result<Self, String> {
+        match value {
+            PowerSavingValue::Fixed(false) => Ok(Self::Never),
+            PowerSavingValue::Fixed(true) => Ok(Self::Always),
+            PowerSavingValue::Name(name) if name == "battery" => Ok(Self::OnBattery),
+            PowerSavingValue::Name(name) => {
+                Err(format!("{name:?} is neither true, false nor \"battery\""))
+            }
+        }
+    }
+}
+
+/// A screen of the past to imitate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Machine {
+    /// Green phosphor that fades slowly.
+    Ibm3278,
+    /// The colour monitor of the first PCs.
+    Ibm5153,
+    Vt100,
+    Vt220,
+    /// A cheap green monitor with coarse lines.
+    Apple2,
+    /// A late, almost flat colour tube.
+    Trinitron,
+}
+
+impl Machine {
+    /// Chosen by eye, not measured.
+    fn look(self) -> &'static str {
+        match self {
+            Self::Ibm3278 => {
+                "[screen]\nphosphor = '#3dff7a'\n\
+                 [effects]\ncurvature = 0.35\nscanlines = 0.25\nglow = 0.6\n\
+                 persistence = 0.7\nvignette = 0.4\n"
+            }
+            Self::Ibm5153 => {
+                "[screen]\nmode = 'color'\nphosphor = '#c4c4c4'\n\
+                 [effects]\ncurvature = 0.45\nscanlines = 0.5\nglow = 0.4\n\
+                 persistence = 0.15\nvignette = 0.35\nmask = 0.5\n"
+            }
+            Self::Vt100 => {
+                "[screen]\nphosphor = '#dfe9ff'\n\
+                 [effects]\ncurvature = 0.5\nscanlines = 0.45\nglow = 0.45\n\
+                 persistence = 0.2\nvignette = 0.45\n"
+            }
+            Self::Vt220 => {
+                "[screen]\nphosphor = '#ffa928'\n\
+                 [effects]\ncurvature = 0.25\nscanlines = 0.4\nglow = 0.5\n\
+                 persistence = 0.35\nvignette = 0.25\n"
+            }
+            Self::Apple2 => {
+                "[screen]\nphosphor = '#41ff4b'\n\
+                 [effects]\ncurvature = 0.55\nscanlines = 0.85\nglow = 0.7\n\
+                 persistence = 0.4\nvignette = 0.5\n"
+            }
+            Self::Trinitron => {
+                "[screen]\nmode = 'color'\nphosphor = 'white'\n\
+                 [effects]\ncurvature = 0.1\nscanlines = 0.3\nglow = 0.35\n\
+                 persistence = 0.1\nvignette = 0.15\nmask = 0.35\n"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Gives everything about the screen and the effects that is not set other values.
+    pub machine: Option<Machine>,
     /// Program and arguments to run instead of the login shell.
     pub shell: Vec<String>,
     /// Lines kept above the screen.
     pub scrollback: Scrollback,
     /// Show the power-on banner.
     pub banner: bool,
+    /// The picture opens with the window and collapses when it closes.
+    pub animation: bool,
     /// Draw less, to save power.
-    pub power_saving: bool,
+    pub power_saving: PowerSaving,
     pub window: WindowConfig,
     pub font: FontConfig,
     pub screen: ScreenConfig,
@@ -110,10 +199,12 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            machine: None,
             shell: Vec::new(),
             scrollback: Scrollback(10_000),
             banner: true,
-            power_saving: false,
+            animation: true,
+            power_saving: PowerSaving::Never,
             window: WindowConfig::default(),
             font: FontConfig::default(),
             screen: ScreenConfig::default(),
@@ -247,6 +338,8 @@ pub struct Effects {
     pub noise: Level,
     /// Animated, so it redraws continuously.
     pub flicker: Level,
+    /// Stripes of red, green and blue light like in a colour tube.
+    pub mask: Level,
 }
 
 impl Effects {
@@ -258,6 +351,7 @@ impl Effects {
         vignette: Level::OFF,
         noise: Level::OFF,
         flicker: Level::OFF,
+        mask: Level::OFF,
     };
 }
 
@@ -271,6 +365,7 @@ impl Default for Effects {
             vignette: Level(0.3),
             noise: Level::OFF,
             flicker: Level::OFF,
+            mask: Level::OFF,
         }
     }
 }
@@ -287,9 +382,22 @@ impl Config {
         }
     }
 
+    /// The file that [`Config::load`] reads, also if it does not exist yet.
+    pub fn path(explicit: Option<&Path>) -> Option<PathBuf> {
+        explicit.map(Path::to_owned).or_else(default_path)
+    }
+
+    pub fn saves_power(&self, on_battery: bool) -> bool {
+        match self.power_saving {
+            PowerSaving::Never => false,
+            PowerSaving::Always => true,
+            PowerSaving::OnBattery => on_battery,
+        }
+    }
+
     /// The effects to draw, which are fewer while saving power.
-    pub fn active_effects(&self) -> Effects {
-        if !self.power_saving {
+    pub fn active_effects(&self, on_battery: bool) -> Effects {
+        if !self.saves_power(on_battery) {
             return self.effects;
         }
         // What is left needs one cheap pass, and nothing after the picture changed.
@@ -302,7 +410,7 @@ impl Config {
         }
     }
 
-    fn read(path: &Path) -> Result<Self, ConfigError> {
+    pub fn read(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
             source,
@@ -312,7 +420,7 @@ impl Config {
 
     /// Parses configuration text; `path` is only used in errors.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        toml::from_str(text).map_err(|error| {
+        let invalid = |error: toml::de::Error| {
             let offset = error.span().map_or(0, |span| span.start);
             let before = text.as_bytes().iter().take(offset);
             ConfigError::Invalid {
@@ -320,7 +428,23 @@ impl Config {
                 line: 1 + before.filter(|byte| **byte == b'\n').count(),
                 message: error.message().to_owned(),
             }
-        })
+        };
+        // Also tells where a mistake is, which the combination below cannot.
+        let config: Self = toml::from_str(text).map_err(invalid)?;
+        let Some(machine) = config.machine else {
+            return Ok(config);
+        };
+        let mut combined: toml::Table = toml::from_str(machine.look()).map_err(invalid)?;
+        let own: toml::Table = toml::from_str(text).map_err(invalid)?;
+        for (name, value) in own {
+            match (combined.get_mut(&name), value) {
+                (Some(toml::Value::Table(look)), toml::Value::Table(own)) => look.extend(own),
+                (_, value) => {
+                    combined.insert(name, value);
+                }
+            }
+        }
+        combined.try_into().map_err(invalid)
     }
 }
 
@@ -354,6 +478,64 @@ mod tests {
     }
 
     #[test]
+    fn machines_have_their_own_look() {
+        let mut looks = Vec::new();
+        for name in [
+            "ibm3278",
+            "ibm5153",
+            "vt100",
+            "vt220",
+            "apple2",
+            "trinitron",
+        ] {
+            let config = parse(&format!("machine = '{name}'")).unwrap();
+            let other = Config {
+                screen: ScreenConfig::default(),
+                effects: Effects::default(),
+                machine: None,
+                ..config.clone()
+            };
+            assert_eq!(other, Config::default(), "{name} changes only the look");
+            let animated = config.effects.noise.is_on() || config.effects.flicker.is_on();
+            assert!(!animated, "{name} would draw all the time");
+            let look = (config.screen, config.effects);
+            assert!(!looks.contains(&look), "{name}");
+            looks.push(look);
+        }
+        let error = parse("\nmachine = 'eniac'").unwrap_err();
+        assert!(error.starts_with("test.toml:2: "), "{error}");
+    }
+
+    #[test]
+    fn own_values_are_stronger_than_those_of_the_machine() {
+        let machine = parse("machine = 'vt220'").unwrap();
+        let text = "machine = 'vt220'\n[screen]\nphosphor = '#010203'\n[effects]\nglow = 0.125\n";
+        let config = parse(text).unwrap();
+        assert_eq!(config.screen.phosphor, Phosphor([1, 2, 3]));
+        assert_eq!(config.effects.glow.get(), 0.125);
+        assert_eq!(config.effects.scanlines, machine.effects.scanlines);
+        // Mistakes are still found in their line.
+        let error = parse("machine = 'vt220'\n[effects]\nglow = 7\n").unwrap_err();
+        assert!(error.starts_with("test.toml:3: "), "{error}");
+    }
+
+    #[test]
+    fn power_saving_can_follow_the_battery() {
+        let saves = |value: &str| {
+            let config = parse(&format!("power_saving = {value}"))?;
+            Ok::<_, String>([false, true].map(|on_battery| config.saves_power(on_battery)))
+        };
+        assert_eq!(saves("false"), Ok([false, false]));
+        assert_eq!(saves("true"), Ok([true, true]));
+        assert_eq!(saves("'battery'"), Ok([false, true]));
+        for wrong in ["'sometimes'", "1"] {
+            let error = saves(wrong).unwrap_err();
+            assert!(error.contains("test.toml:1"), "{error}");
+            assert!(error.contains("battery"), "{error}");
+        }
+    }
+
+    #[test]
     fn phosphors_have_names() {
         let phosphor = |name| {
             let config = parse(&format!("[screen]\nphosphor = '{name}'"));
@@ -376,9 +558,9 @@ mod tests {
     fn saving_power_turns_expensive_effects_off() {
         let text = "[effects]\ncurvature = 0.7\nglow = 1\nnoise = 1\nflicker = 1\n";
         let config = parse(text).unwrap();
-        assert_eq!(config.active_effects(), config.effects);
+        assert_eq!(config.active_effects(false), config.effects);
         let config = parse(&format!("power_saving = true\n{text}")).unwrap();
-        let active = config.active_effects();
+        let active = config.active_effects(false);
         for effect in [
             active.persistence,
             active.glow,

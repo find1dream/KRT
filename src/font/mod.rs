@@ -42,7 +42,8 @@ pub struct GlyphKey {
     pub wide: bool,
 }
 
-/// A glyph image: coverage from 0 to 255 per pixel.
+/// A glyph image: coverage from 0 to 255 per pixel. With colours, each row has all its red
+/// values first, then green, blue and coverage.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Glyph {
     /// Position relative to the top left corner of the cell.
@@ -50,6 +51,7 @@ pub struct Glyph {
     pub top: i32,
     pub width: u32,
     pub height: u32,
+    pub colored: bool,
     pub coverage: Vec<u8>,
 }
 
@@ -99,7 +101,7 @@ impl Fonts {
         let font = FontRef::from_index(&main, main_index)
             .ok_or_else(|| FontError::Unusable(config.family.clone().unwrap_or_default()))?;
         let metrics = measure(&font, pixels);
-        info!(?metrics, family = config.family, "main font");
+        info!(?metrics, "main font");
         Ok(Self {
             context: ScaleContext::new(),
             pixels,

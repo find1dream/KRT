@@ -6,23 +6,30 @@
 
 mod cell;
 mod grid;
+mod link;
 #[cfg(test)]
 mod picture_tests;
+mod search;
 mod selection;
 #[cfg(test)]
 mod tests;
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
 
 use unicode_width::UnicodeWidthChar;
 
 pub use cell::{Cell, Color, Flags, Row};
 use grid::Insertion;
 pub use grid::{Grid, Point};
+pub use link::Link;
+use search::Progress;
+pub use search::{Search, Seek};
 use selection::Selection;
 pub use selection::{Anchor, SelectionKind, Span};
 
-use crate::graphics::{Canvas, Graphics, Picture};
+use crate::graphics::{Canvas, Graphics, PLACEHOLDER, Picture, placeholder};
 use crate::vt::{Action, Csi, Params, Parser};
 
 /// Replies beyond this are dropped; a program that never reads them cannot use memory.
@@ -136,6 +143,7 @@ impl Default for Modes {
 struct Pen {
     fg: Color,
     bg: Color,
+    underline: Color,
     flags: Flags,
 }
 
@@ -217,6 +225,9 @@ struct State {
     /// Width and height in pixels, zero while unknown.
     cell: (u32, u32),
     graphics: Graphics,
+    /// Belongs to the text that is printed next.
+    link: Option<Arc<str>>,
+    links: link::Store,
     colors: ReportedColors,
     replies: Vec<u8>,
     events: Vec<Event>,
@@ -259,7 +270,35 @@ impl Terminal {
     pub fn pictures(&self) -> impl Iterator<Item = Picture<'_>> {
         let first = self.view_line(0);
         let lines = first..first + self.size().rows() as u64;
-        self.state.graphics.pictures(self.state.on_alternate, lines)
+        let graphics = &self.state.graphics;
+        // Looking for placeholders in the whole view only makes sense if one can have a meaning.
+        let virtuals = graphics.virtuals().into_iter();
+        let tiles = virtuals.flat_map(move |virtuals| {
+            (0..self.size().rows()).flat_map(move |row| {
+                let tiles = placeholder::tiles(&self.view_row(row).cells);
+                virtuals.show(row, tiles, self.state.cell)
+            })
+        });
+        graphics
+            .pictures(self.state.on_alternate, lines, self.state.cell)
+            .chain(tiles)
+    }
+
+    /// Keys of the pixels that all images show now, also if they are out of view.
+    pub fn image_keys(&self) -> impl Iterator<Item = u64> {
+        let images = self.state.graphics.images().iter();
+        images.map(|image| image.shown().key)
+    }
+
+    /// Goes on with the animations of visible images. Returns when the next frame is due.
+    pub fn animate(&mut self, now: Instant) -> Option<Instant> {
+        if !self.state.graphics.is_animated() {
+            return None;
+        }
+        let visible = self.pictures().map(|picture| picture.image.key).collect();
+        let (changed, next) = self.state.graphics.advance(&visible, now);
+        self.state.dirty |= changed;
+        next
     }
 
     #[cfg(test)]
@@ -355,6 +394,63 @@ impl Terminal {
         }
     }
 
+    /// The address at a cell of the view that can be opened.
+    pub fn link_at(&self, at: Point) -> Option<Link> {
+        link::at(&self.state.screen().grid, self.view_line(at.row), at.col)
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.state.dirty |= self.state.selection.take().is_some();
+    }
+
+    /// Begins to look for the next place with `text`. The first one is looked for from the end
+    /// of the view upwards.
+    pub fn start_search(&self, text: &str, seek: Seek) -> Search {
+        let from = match self.selection() {
+            Some(span) => span.start,
+            None => (self.view_line(self.size().rows() - 1), usize::MAX - 1),
+        };
+        Search::new(&self.state.screen().grid, text, from, seek)
+    }
+
+    /// Looks further, until `until` at the latest. Selects what was found and brings it into
+    /// view, or selects nothing if there is none. Returns whether something was found once that
+    /// is known.
+    pub fn search(&mut self, search: &mut Search, until: Instant) -> Option<bool> {
+        let span = match search.advance(&self.state.screen().grid, until) {
+            Progress::More => return None,
+            Progress::Done(Some(span)) => span,
+            Progress::Done(None) => {
+                self.clear_selection();
+                return Some(false);
+            }
+        };
+        let anchor = |(line, col), right_half| Anchor {
+            line,
+            col,
+            right_half,
+        };
+        self.select(SelectionKind::Character, anchor(span.start, false));
+        self.extend_selection(anchor((span.end.0, span.end.1 - 1), true));
+        self.reveal(span.start.0);
+        Some(true)
+    }
+
+    /// Scrolls the view to the line with this number if it is not in it.
+    fn reveal(&mut self, line: u64) {
+        let rows = self.size().rows();
+        let top = self.view_line(0);
+        if (top..top + rows as u64).contains(&line) {
+            return;
+        }
+        // To the middle, for some context.
+        let newest = self.state.screen().grid.line_number(0);
+        let wanted = (newest + rows as u64 / 2).saturating_sub(line);
+        let wanted = usize::try_from(wanted).unwrap_or(usize::MAX);
+        self.scroll_view(isize::MIN);
+        self.scroll_view(isize::try_from(wanted).unwrap_or(isize::MAX));
+    }
+
     /// The selected cells.
     pub fn selection(&self) -> Option<Span> {
         self.state.selection.as_ref()?.span()
@@ -372,6 +468,11 @@ impl Terminal {
 
     pub fn take_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.state.events)
+    }
+
+    /// Changes the colours that are reported to programs.
+    pub fn set_colors(&mut self, colors: ReportedColors) {
+        self.state.colors = colors;
     }
 
     /// Whether anything visible may have changed since the last call.
@@ -400,6 +501,11 @@ fn push_text(cells: &[Cell], out: &mut String) {
         if cell.flags.contains(Flags::WIDE_SPACER) || cell.flags.contains(Flags::WRAP_PAD) {
             continue;
         }
+        if cell.c == PLACEHOLDER {
+            // Part of an image, not text.
+            out.push(' ');
+            continue;
+        }
         out.push(cell.c);
         out.extend(cell.marks());
     }
@@ -425,6 +531,8 @@ impl State {
             colors,
             cell: (0, 0),
             graphics: Graphics::default(),
+            link: None,
+            links: link::Store::default(),
             replies: Vec::new(),
             events: Vec::new(),
             dirty: true,
@@ -638,6 +746,7 @@ impl State {
         }
         let Cursor { at, pen, .. } = *self.cursor();
         let insert = self.modes.insert;
+        let link = self.link.clone();
         let row = self.cursor_row();
         row.split_wide_at(at.col);
         if insert {
@@ -649,10 +758,21 @@ impl State {
         } else {
             pen.flags
         };
-        row.cells[at.col] = Cell::new(c, pen.fg, pen.bg, flags);
+        let mut cell = Cell::new(c, pen.fg, pen.bg, flags);
+        if c == PLACEHOLDER && pen.underline != Color::Default {
+            cell.set_underline_color(pen.underline);
+        }
+        if let Some(link) = &link {
+            cell.set_link(Arc::clone(link));
+        }
+        row.cells[at.col] = cell;
         if wide {
             let flags = pen.flags.with(Flags::WIDE_SPACER);
-            row.cells[at.col + 1] = Cell::new(' ', pen.fg, pen.bg, flags);
+            let mut spacer = Cell::new(' ', pen.fg, pen.bg, flags);
+            if let Some(link) = link {
+                spacer.set_link(link);
+            }
+            row.cells[at.col + 1] = spacer;
         }
         let cursor = self.cursor();
         if at.col + width >= cols {
@@ -860,7 +980,6 @@ impl State {
         self.modes.origin = self.cursor().origin;
     }
 
-    /// Full reset. Scrollback survives, as it is the user's rather than the program's.
     /// Answers `CSI 14 t`, `16 t` and `18 t`.
     fn report_size(&mut self, what: u16) {
         let (rows, cols) = (self.size.rows(), self.size.cols());
@@ -874,6 +993,7 @@ impl State {
         self.reply(report.as_bytes());
     }
 
+    /// Full reset. Scrollback survives, as it is the user's rather than the program's.
     fn reset(&mut self) {
         let fresh = Self {
             cell: self.cell,
@@ -887,12 +1007,15 @@ impl State {
             replies,
             events,
             mut graphics,
+            links,
             ..
         } = std::mem::replace(self, fresh);
         self.primary.grid = primary.grid;
         self.replies = replies;
         graphics.clear();
         self.graphics = graphics;
+        // The scrollback still has some of them.
+        self.links = links;
         self.events = events;
     }
 
@@ -1270,6 +1393,7 @@ impl State {
                 n @ 100..=107 => pen.bg = Color::Indexed((n - 100 + 8) as u8),
                 39 => pen.fg = Color::Default,
                 49 => pen.bg = Color::Default,
+                59 => pen.underline = Color::Default,
                 target @ (38 | 48 | 58) => {
                     let color = if group.len() > 1 {
                         grouped_color(&group[1..])
@@ -1288,7 +1412,8 @@ impl State {
                     match (target, color) {
                         (38, Some(color)) => pen.fg = color,
                         (48, Some(color)) => pen.bg = color,
-                        // Underline colour is consumed but not drawn.
+                        // Not drawn.
+                        (58, Some(color)) => pen.underline = color,
                         _ => {}
                     }
                 }
@@ -1323,6 +1448,10 @@ impl State {
             "10" if rest == "?" => self.reply_color("10", self.colors.foreground),
             "11" if rest == "?" => self.reply_color("11", self.colors.background),
             "12" if rest == "?" => self.reply_color("12", self.colors.foreground),
+            "8" => {
+                let address = rest.split_once(';').map(|(_, address)| address);
+                self.link = address.and_then(|address| self.links.add(address));
+            }
             // Reading the clipboard ("?") is deliberately unsupported.
             "52" => {
                 if let Some((target, data)) = rest.split_once(';')

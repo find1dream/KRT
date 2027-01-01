@@ -79,14 +79,18 @@ fn rgb_and_rgba() {
     assert_eq!(reply, ok("i=7;OK"));
     let image = &graphics.images()[0];
     assert_eq!(
-        (image.id, image.pixels.width, image.pixels.height),
+        (
+            image.id,
+            image.shown().pixels.width,
+            image.shown().pixels.height
+        ),
         (7, 1, 2)
     );
-    assert_eq!(image.pixels.rgba, [RED, BLUE].concat());
+    assert_eq!(image.shown().pixels.rgba, [RED, BLUE].concat());
 
     // RGBA is the default, and without an id nobody wants a reply.
     assert_eq!(send(&mut graphics, "s=1,v=1", &[1, 2, 3, 4]), None);
-    assert_eq!(graphics.images()[1].pixels.rgba, [1, 2, 3, 4]);
+    assert_eq!(graphics.images()[1].shown().pixels.rgba, [1, 2, 3, 4]);
 }
 
 #[test]
@@ -132,7 +136,11 @@ fn png_of_every_kind() {
             ok("i=1;OK"),
             "{color:?}"
         );
-        assert_eq!(graphics.images()[0].pixels.rgba, expected, "{color:?}");
+        assert_eq!(
+            graphics.images()[0].shown().pixels.rgba,
+            expected,
+            "{color:?}"
+        );
     }
 }
 
@@ -141,7 +149,10 @@ fn compressed() {
     let mut graphics = Graphics::default();
     let data = zlib(&[RED, BLUE].concat());
     assert_eq!(send(&mut graphics, "o=z,s=2,v=1,i=1", &data), ok("i=1;OK"));
-    assert_eq!(graphics.images()[0].pixels.rgba, [RED, BLUE].concat());
+    assert_eq!(
+        graphics.images()[0].shown().pixels.rgba,
+        [RED, BLUE].concat()
+    );
     let data = zlib(&png(
         png::ColorType::Rgba,
         png::BitDepth::Eight,
@@ -149,7 +160,7 @@ fn compressed() {
         &RED,
     ));
     assert_eq!(send(&mut graphics, "o=z,f=100,i=1", &data), ok("i=1;OK"));
-    assert_eq!(graphics.images()[0].pixels.rgba, RED);
+    assert_eq!(graphics.images()[0].shown().pixels.rgba, RED);
 }
 
 #[test]
@@ -159,7 +170,10 @@ fn chunks() {
     assert_eq!(send(&mut graphics, "m=1", &[255, 0, 0]), None);
     assert!(graphics.images().is_empty(), "incomplete");
     assert_eq!(send(&mut graphics, "m=0", &[255, 255]), ok("i=3;OK"));
-    assert_eq!(graphics.images()[0].pixels.rgba, [RED, BLUE].concat());
+    assert_eq!(
+        graphics.images()[0].shown().pixels.rgba,
+        [RED, BLUE].concat()
+    );
 }
 
 #[test]
@@ -180,10 +194,10 @@ fn a_used_id_is_replaced() {
     send(&mut graphics, "s=1,v=1,i=1", &RED);
     send(&mut graphics, "s=1,v=1,i=1", &BLUE);
     assert_eq!(graphics.images().len(), 1);
-    assert_eq!(graphics.images()[0].pixels.rgba, BLUE);
+    assert_eq!(graphics.images()[0].shown().pixels.rgba, BLUE);
     // But not by something broken.
     send(&mut graphics, "s=5,v=1,i=1", &RED);
-    assert_eq!(graphics.images()[0].pixels.rgba, BLUE);
+    assert_eq!(graphics.images()[0].shown().pixels.rgba, BLUE);
 }
 
 #[test]
@@ -460,4 +474,277 @@ fn clearing_forgets_images_and_uploads() {
     assert_eq!(graphics.pending_bytes(), 0);
     send(&mut graphics, "m=0", &RED);
     assert!(graphics.images().is_empty());
+}
+
+/// kitty's own `icat` names the action in every chunk.
+#[test]
+fn chunks_can_repeat_the_action() {
+    for action in ["t", "T", "q"] {
+        let mut graphics = Graphics::default();
+        let first = format!("a={action},i=5,f=24,s=2,v=1,m=1");
+        assert_eq!(send(&mut graphics, &first, &[1, 2, 3]), None);
+        let last = format!("a={action},m=0");
+        assert_eq!(
+            send(&mut graphics, &last, &[4, 5, 6]),
+            ok("i=5;OK"),
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn features_are_reported() {
+    for (query, reply) in [
+        ("i=31,e=T,U=1,C=1", "i=31,e=T,U=1,C=1;OK"),
+        ("i=32,e=p,k=2,U=2,z=-5,c=3,H=1", "i=32,e=p,k=2,z=-5,c=3;OK"),
+        ("i=32,e=p,k=3,C=0,x=0", "i=32,e=p;OK"),
+        ("i=33,e=t,f=24,o=z,t=f", "i=33,e=t,f=24,o=z;OK"),
+        ("i=33,e=t,f=32,t=d,c=1", "i=33,e=t;OK"),
+        ("i=34,e=d,d=Z,z=1", "i=34,e=d,d=Z,z=1;OK"),
+        ("i=35,e=r", "i=35;OK"),
+        (
+            "i=36,e=f,r=1,X=1,Y=5,z=-1,f=24",
+            "i=36,e=f,r=1,X=1,Y=5,z=-1,f=24;OK",
+        ),
+        ("i=36,e=f,X=2,C=1", "i=36,e=f;OK"),
+        ("i=37,e=a,s=3,v=1,s=4", "i=37,e=a,v=1;OK"),
+        ("i=38,e=c,C=1,X=4,w=2,U=1", "i=38,e=c,C=1,X=4,w=2;OK"),
+    ] {
+        let mut graphics = Graphics::default();
+        send(&mut graphics, "i=1,s=2,v=1,f=24,m=1", &[1, 2, 3]);
+        assert_eq!(send(&mut graphics, &format!("a=q,{query}"), &[]), ok(reply));
+        // An upload goes on.
+        assert_eq!(send(&mut graphics, "m=0", &[4, 5, 6]), ok("i=1;OK"));
+    }
+    let mut graphics = Graphics::default();
+    assert_eq!(send(&mut graphics, "a=q,e=T,U=1", &[]), None);
+}
+
+// ----- Animation -----
+
+#[test]
+fn frames_are_sent_in_chunks_and_numbered() {
+    let mut graphics = Graphics::default();
+    send(&mut graphics, "i=1,s=2,v=1", &[RED, RED].concat());
+    assert_eq!(
+        send(&mut graphics, "a=f,i=1,s=1,v=1,x=1,c=1,m=1", &BLUE[..3]),
+        None
+    );
+    assert_eq!(send(&mut graphics, "a=f,m=0", &BLUE[3..]), ok("i=1,r=2;OK"));
+    let reply = send(&mut graphics, "a=f,i=1,r=1,s=1,v=1", &BLUE);
+    assert_eq!(reply, ok("i=1,r=1;OK"));
+    assert_eq!(
+        graphics.images()[0].shown().pixels.rgba,
+        [BLUE, RED].concat()
+    );
+    assert_eq!(send(&mut graphics, "a=a,i=1,c=2", &[]), None);
+    assert_eq!(
+        graphics.images()[0].shown().pixels.rgba,
+        [RED, BLUE].concat()
+    );
+    assert_eq!(
+        send(&mut graphics, "a=c,i=1,r=2,c=1,C=1", &[]),
+        ok("i=1;OK")
+    );
+    send(&mut graphics, "a=a,i=1,c=1", &[]);
+    assert_eq!(
+        graphics.images()[0].shown().pixels.rgba,
+        [RED, BLUE].concat()
+    );
+}
+
+#[test]
+fn animation_commands_need_an_existing_image() {
+    let mut graphics = Graphics::default();
+    for control in [
+        "a=f,i=7,s=1,v=1",
+        "a=f,I=7,s=1,v=1",
+        "a=a,i=7,s=3",
+        "a=c,i=7,r=1,c=2",
+    ] {
+        assert_eq!(
+            code(send(&mut graphics, control, &RED)),
+            "ENOENT",
+            "{control}"
+        );
+    }
+    send(&mut graphics, "i=7,s=1,v=1", &RED);
+    for (control, expected) in [
+        ("a=f,i=7,s=2,v=1", "EINVAL"),
+        ("a=f,i=7,s=1,v=1,c=5", "ENOENT"),
+        ("a=f,i=7,t=f,s=1,v=1", "EPERM"),
+        ("a=c,i=7,r=1,c=2", "ENOENT"),
+        ("a=c,i=7,r=1,c=1", "EINVAL"),
+    ] {
+        assert_eq!(
+            code(send(&mut graphics, control, &RED)),
+            expected,
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn frames_are_deleted() {
+    let mut graphics = Graphics::default();
+    graphics.run(format!("a=T,i=1,s=1,v=1,q=2;{}", encode(&RED)).as_bytes());
+    send(&mut graphics, "a=f,i=1,s=1,v=1", &BLUE);
+    send(&mut graphics, "a=d,d=f,i=1", &[]);
+    assert_eq!(graphics.images()[0].shown().pixels.rgba, BLUE);
+    send(&mut graphics, "a=d,d=f,i=1", &[]);
+    assert_eq!(graphics.images().len(), 1, "the last frame stays");
+    assert_eq!(graphics.placement_count(), 1);
+}
+
+#[test]
+fn frames_have_a_limit_of_their_own() {
+    let mut graphics = Graphics::default();
+    // 64 MB each.
+    let large = zlib(&vec![255; 64 << 20]);
+    let image = |id: u32| format!("i={id},s=4096,v=4096,o=z");
+    let mut now = Instant::now();
+    let mut send = |graphics: &mut Graphics, control: &str, data: &[u8]| {
+        now += Duration::from_secs(10);
+        let body = format!("{control};{}", encode(data));
+        let reply = graphics.execute_at(body.as_bytes(), &canvas(), now).reply;
+        let code = code(Some(reply.unwrap_or_else(|| ";".to_owned())));
+        code.trim_end_matches("\x1b\\").to_owned()
+    };
+    send(&mut graphics, "a=T,i=1,s=1,v=1", &RED);
+    send(&mut graphics, &image(2), &large);
+    for _ in 0..7 {
+        assert_eq!(send(&mut graphics, "a=f,i=2,s=1,v=1", &RED), "OK");
+    }
+    // The eighth does not fit, due to what is needed besides the pixels.
+    assert_eq!(send(&mut graphics, "a=f,i=2,s=1,v=1", &RED), "ENOSPC");
+    // Changing one is still possible.
+    assert_eq!(send(&mut graphics, "a=f,i=2,r=3,s=1,v=1", &RED), "OK");
+    let ids = |graphics: &Graphics| -> Vec<u32> {
+        graphics.images().iter().map(|image| image.id).collect()
+    };
+    assert_eq!(
+        ids(&graphics),
+        [1, 2],
+        "other images are not removed for frames"
+    );
+    // An animation that is not displayed makes room for another one.
+    send(&mut graphics, &image(3), &large);
+    assert_eq!(send(&mut graphics, "a=f,i=3,s=1,v=1", &RED), "OK");
+    assert_eq!(ids(&graphics), [1, 3]);
+    send(&mut graphics, "a=p,i=3", &[]);
+    for _ in 0..6 {
+        send(&mut graphics, "a=f,i=3,s=1,v=1", &RED);
+    }
+    send(&mut graphics, &image(4), &large);
+    assert_eq!(send(&mut graphics, "a=f,i=4,s=1,v=1", &RED), "ENOSPC");
+    assert_eq!(ids(&graphics), [1, 3, 4], "it is displayed");
+}
+
+#[test]
+fn the_number_of_frames_is_limited() {
+    let mut graphics = Graphics::default();
+    send(&mut graphics, "i=1,s=1,v=1", &RED);
+    let frame = format!("a=f,i=1,s=1,v=1;{}", encode(&RED));
+    let failure = (0..10_000).find_map(|index| {
+        let reply = graphics.run(frame.as_bytes())?;
+        reply.contains("ENOSPC").then_some(index)
+    });
+    assert_eq!(failure, Some(4095));
+}
+
+#[test]
+fn small_commands_cannot_cause_endless_copying() {
+    let mut graphics = Graphics::default();
+    let row = zlib(&vec![255; 64 << 20]);
+    let now = Instant::now();
+    send(&mut graphics, "i=2,s=4096,v=4096,o=z", &row);
+    let edit = format!("a=f,i=2,r=1,s=1,v=1;{}", encode(&RED));
+    let count = (0..1000)
+        .take_while(|_| {
+            let reply = graphics.execute_at(edit.as_bytes(), &canvas(), now).reply;
+            reply.is_some_and(|reply| reply.contains("OK"))
+        })
+        .count();
+    assert!((10..200).contains(&count), "{count}");
+}
+
+#[test]
+fn many_animations_share_their_time() {
+    let mut graphics = Graphics::default();
+    // 1023x256 pixels are a bit less than a megabyte.
+    let large = zlib(&vec![255; 4 * 1023 * 256]);
+    for id in 1..=40 {
+        let command = format!("a=T,i={id},s=1023,v=256,o=z;{}", encode(&large));
+        graphics.run(command.as_bytes());
+        graphics.run(format!("a=f,i={id},z=1,s=1,v=1;{}", encode(&RED)).as_bytes());
+        graphics.run(format!("a=a,i={id},r=1,z=1,s=3").as_bytes());
+    }
+    let visible = graphics.images().iter().map(|image| image.key).collect();
+    let mut now = Instant::now();
+    let start = now;
+    let mut drawn = 0;
+    while now < start + Duration::from_secs(1) {
+        let (changed, next) = graphics.advance(&visible, now);
+        drawn += usize::from(changed);
+        // Asking too early changes nothing.
+        let (early, same) = graphics.advance(&visible, now);
+        assert!(!changed || (!early && same == next));
+        now = next
+            .expect("they run")
+            .max(now + Duration::from_micros(100));
+    }
+    assert!(
+        (5..=20).contains(&drawn),
+        "{drawn} pictures with 40 MB each"
+    );
+}
+
+#[test]
+fn compressed_frames_go_on_when_there_is_much_to_do() {
+    // Frames often contain only what changed.
+    for rows in [512, 500] {
+        let mut graphics = Graphics::default();
+        let pixels = encode(&zlib(&vec![7; 2048 * rows]));
+        let mut now = Instant::now();
+        let mut send = |graphics: &mut Graphics, action: &str| {
+            now += Duration::from_millis(1);
+            let body = format!("{action}i=1,s=512,v={rows},o=z;{pixels}");
+            let reply = graphics.execute_at(body.as_bytes(), &canvas(), now).reply;
+            reply.is_some_and(|reply| reply.contains("OK"))
+        };
+        let image = encode(&zlib(&vec![7; 1 << 20]));
+        let body = format!("i=1,s=512,v=512,o=z;{image}");
+        graphics.execute_at(body.as_bytes(), &canvas(), Instant::now());
+        assert!(send(&mut graphics, "a=f,"));
+        // Nearly all of it at once.
+        graphics.allowance.spend(WORK_BURST as usize - (4 << 20));
+        let accepted: Vec<bool> = (0..80).map(|_| send(&mut graphics, "a=f,r=2,")).collect();
+        let late = accepted[40..].iter().filter(|ok| **ok).count();
+        assert!((3..30).contains(&late), "{late} of 40 with {rows} rows");
+    }
+}
+
+#[test]
+fn a_frame_larger_than_its_image_is_refused_without_harm() {
+    let mut graphics = Graphics::default();
+    assert_eq!(send(&mut graphics, "i=1,s=1,v=1", &RED), ok("i=1;OK"));
+    let reply = send(&mut graphics, "a=f,i=1,s=2,v=1", &[RED, RED].concat());
+    assert!(reply.is_some_and(|reply| reply.contains("EINVAL")));
+    let reply = send(&mut graphics, "i=2,s=1,v=1,o=z", &zlib(&RED));
+    assert_eq!(reply, ok("i=2;OK"));
+}
+
+#[test]
+fn an_animation_starts_even_if_there_is_much_to_do() {
+    let mut graphics = Graphics::default();
+    let now = Instant::now();
+    let pixels = encode(&vec![7; 4096]);
+    for action in ["", "a=f,", "a=f,"] {
+        let body = format!("{action}i=1,s=32,v=32;{pixels}");
+        graphics.execute_at(body.as_bytes(), &canvas(), now);
+    }
+    graphics.allowance.spend(1 << 30);
+    graphics.execute_at(b"a=a,i=1,s=3,c=2", &canvas(), now);
+    let film = &graphics.images[0].film;
+    assert!(film.is_animated() && !film.shows(2));
 }

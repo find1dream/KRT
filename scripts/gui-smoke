@@ -80,6 +80,46 @@ wtype -s 300 -k Return
 wait $pid || fail "paste test"
 [ "$(cat /tmp/pasted)" = "from outside" ] || fail "pasting does not work"
 
+# Searching finds text in the history, and it can be copied.
+"$krt" -e sh -c 'echo "a Needle there"; seq 200; exec cat > /tmp/searched' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k f -m shift -m ctrl
+wtype -s 300 'needlx' -k BackSpace 'e'
+sleep 1
+grim "$out/search.png"
+wtype -s 300 -M ctrl -M shift -k c -m shift -m ctrl
+sleep 1
+[ "$(timeout 5 wl-paste -n)" = "Needle" ] || fail "searching does not select the match"
+wtype -s 300 -k Escape 'typed' -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/searched)" = "typed" ] || fail "the program got what was searched for"
+
+# A changed configuration is used at once; a wrong one is reported in the title and ignored.
+live=/tmp/live/config.toml
+mkdir -p /tmp/live
+plain='curvature = 0\nglow = 0\nvignette = 0\nscanlines = 0\npersistence = 0\n'
+printf "[screen]\nphosphor = '#ff0000'\n[effects]\n$plain" > $live
+KRT_LOG=krt=debug "$krt" -c $live -e sh -c 'printf "\033[7m%2000s" ""; exec cat' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+color() { grim "$out/live.png"; convert "$out/live.png" -format '%[fx:int(2*p{300,100}.r)] %[fx:int(2*p{300,100}.g)]' info:; }
+title() { swaymsg -t get_tree | grep -o '"name": "[^"]*config.toml:[^"]*"' || true; }
+[ "$(color)" = "1 0" ] || fail "the screen is not red: $(color)"
+printf "[screen]\nphosphor = '#00ff00'\n[font]\nsize = 30\n[effects]\n$plain" > /tmp/live/new
+mv /tmp/live/new $live
+sleep 2
+[ "$(color)" = "0 1" ] || fail "the new colour is not used: $(color)"
+[ -z "$(title)" ] || fail "unexpected title"
+printf '"\\u0000mistake" = 1\n' >> $live
+sleep 1
+[ "$(color)" = "0 1" ] || fail "a wrong configuration changes the colour"
+[ -n "$(title)" ] || fail "the mistake is not shown"
+kill $pid
+wait $pid || true
+
 # What is behind the window shows through the glass, here at half strength.
 printf '[screen]\nopacity = 0.5\n[effects]\ncurvature = 0\nglow = 0\nvignette = 0\nscanlines = 0\n' > /tmp/glass.toml
 "$krt" -c /tmp/glass.toml -e cat > "$out/krt.log" 2>&1 &
@@ -90,6 +130,53 @@ kill $pid
 wait $pid || true
 blue=$(convert "$out/glass.png" -format '%[fx:int(255*p{500,500}.b)]' info:)
 [ "$blue" -gt 60 ] && [ "$blue" -lt 150 ] || fail "the glass is not half transparent (blue $blue of 192)"
+
+# A window that nobody sees yet does not use the processor, and it ends with its program.
+swaymsg -q 'for_window [app_id="krt"] move to workspace 2'
+"$krt" -e sh -c 'sleep 6' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 2
+before=$(awk '{print $14 + $15}' /proc/$pid/stat)
+sleep 2
+used=$(($(awk '{print $14 + $15}' /proc/$pid/stat) - before))
+[ "$used" -lt 20 ] || fail "a hidden window used $used ticks in 2 seconds"
+wait $pid || fail "hidden window"
+swaymsg -q 'for_window [app_id="krt"] move to workspace 1'
+
+# Searching a long history goes on without any other event.
+printf 'scrollback = 400000\n' > /tmp/long.toml
+"$krt" -c /tmp/long.toml -e sh -c 'echo "the needle"; seq 1 300000; exec cat' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 6
+wtype -s 300 -M ctrl -M shift -k f -m shift -m ctrl
+wtype -s 300 needle
+sleep 3
+wtype -s 300 -M ctrl -M shift -k c -m shift -m ctrl
+sleep 0.5
+[ "$(wl-paste -n)" = needle ] || fail "nothing found in a long history: $(wl-paste -n)"
+kill $pid
+wait $pid || true
+
+# Text for a search bar that was closed meanwhile goes nowhere.
+printf 'secret-paste\n' | wl-copy
+"$krt" -e sh -c 'exec cat > /tmp/got' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k f -m shift -m ctrl
+sleep 0.5
+pkill -STOP wl-copy
+wtype -s 300 -M ctrl -M shift -k v -m shift -m ctrl
+sleep 0.5
+wtype -s 300 -k Escape
+sleep 0.3
+pkill -CONT wl-copy
+sleep 1
+[ ! -s /tmp/got ] || fail "the program got what was pasted into the search bar"
+wtype -s 300 -M ctrl -M shift -k v -m shift -m ctrl
+sleep 1
+grep -q secret-paste /tmp/got || fail "pasting does not work after searching"
+kill $pid
+wait $pid || true
 
 # The configured size holds on a scaled monitor.
 swaymsg -q 'for_window [app_id="krt"] floating enable'

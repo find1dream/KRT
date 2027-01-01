@@ -1,5 +1,12 @@
 # KRT configuration. Copy to ~/.config/krt/config.toml and keep what you want to change;
 # the values shown are the defaults.
+# Changes take effect when the file is saved. Only new windows use another shell, scrollback,
+# banner or window size.
+
+# A screen of the past to imitate: "ibm3278" or "apple2" (green), "vt100" (white), "vt220"
+# (amber), "ibm5153" or "trinitron" (colour). It replaces the defaults of [screen] and [effects]
+# below; lines that you keep there are stronger, so remove the ones it should decide.
+# machine = "vt220"
 
 # Program and arguments to run instead of your shell, e.g. ["fish", "-l"].
 shell = []
@@ -7,7 +14,11 @@ shell = []
 scrollback = 10000
 # Power-on banner; any key skips it.
 banner = true
+# The picture opens with the window and collapses to a dot when it closes; not while saving
+# power or with all effects off.
+animation = true
 # Saves power: no persistence, glow, noise or flicker, and at most 30 pictures per second.
+# true, false, or "battery" for while the computer runs on its battery.
 power_saving = false
 
 [window]
@@ -30,7 +41,7 @@ mode = "mono"
 # "amber", "green", "white" or a colour like "#ffb000".
 phosphor = "amber"
 # Less than 1 lets the desktop shine through where nothing is lit. Blurring it is up to the
-# desktop, see the README.
+# desktop, see the README. Under X11 a window has to be opened with less than 1 for that.
 opacity = 1.0
 
 # Strength of each effect from 0 (off) to 1.
@@ -40,6 +51,8 @@ scanlines = 0.35
 glow = 0.5
 persistence = 0.3
 vignette = 0.3
+# Stripes of red, green and blue like in a colour tube; best with mode = "color".
+mask = 0
 # These two are animated and redraw the screen all the time.
 noise = 0
 flicker = 0

@@ -1,23 +1,29 @@
 //! Drawing with the GPU.
 
 mod atlas;
+mod damage;
 mod effects;
+mod images;
 mod scene;
 mod text;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
 pub use atlas::Glyphs;
+use damage::Previous;
 use effects::EffectPasses;
+use images::ImagePass;
+use scene::Layer;
 pub use scene::{Overlay, Scene};
 use text::TextPass;
 
 use crate::config::Effects;
 use crate::frame::Afterglow;
+use crate::tube::Beam;
 
 /// Format of all intermediate pictures: blending and filtering happen in linear light.
 const PICTURE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -148,6 +154,7 @@ pub struct Moment {
     /// Running time, for animated effects.
     pub seconds: f32,
     pub afterglow: Afterglow,
+    pub beam: Beam,
 }
 
 impl Default for Moment {
@@ -155,6 +162,7 @@ impl Default for Moment {
         Self {
             seconds: 0.0,
             afterglow: Afterglow::Clear,
+            beam: Beam::FULL,
         }
     }
 }
@@ -164,8 +172,10 @@ pub struct Renderer {
     gpu: Gpu,
     size: (u32, u32),
     text: TextPass,
+    images: ImagePass,
     /// Absent if every effect is off; text is then drawn directly.
     effects: Option<EffectPasses>,
+    previous: Previous,
 }
 
 impl Renderer {
@@ -176,10 +186,17 @@ impl Renderer {
         let text_format = if effects.is_some() { PICTURE } else { format };
         Self {
             text: TextPass::new(&gpu, text_format),
+            images: ImagePass::new(&gpu, text_format),
             size,
+            previous: Previous::default(),
             effects,
             gpu,
         }
+    }
+
+    /// When to draw again because there may be memory for what is missing.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.images.retry_at()
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -187,36 +204,86 @@ impl Renderer {
         if let Some(effects) = &mut self.effects {
             effects.resize(&self.gpu, size);
         }
+        // The new textures are empty.
+        self.previous = Previous::default();
     }
 
     pub fn draw(
         &mut self,
-        scene: &Scene,
+        scene: &Scene<'_>,
         glyphs: &mut Glyphs,
         moment: &Moment,
         target: &wgpu::TextureView,
     ) {
         let gpu = &self.gpu;
+        self.text.prepare(gpu, scene, glyphs, self.size);
+        if self.images.prepare(gpu, scene, self.size) {
+            // It is where it was, so nothing else tells that it has to be drawn.
+            self.previous = Previous::default();
+        }
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        let text_target = match &self.effects {
-            Some(effects) => effects.text_target(),
-            None => target,
+        let height = self.size.1;
+        let changed = self.previous.replace(scene, glyphs.generation(), height);
+        let (text_target, rows) = match &self.effects {
+            Some(effects) => (effects.text_target(), changed.clone()),
+            // The textures of windows do not keep the last picture.
+            None => (target, 0..height),
         };
-        self.text
-            .draw(gpu, &mut encoder, scene, glyphs, self.size, text_target);
+        if !rows.is_empty() {
+            let width = self.size.0;
+            let mut pass = begin(&mut encoder, scene, text_target, rows == (0..height));
+            if rows != (0..height) {
+                pass.set_scissor_rect(0, rows.start, width, rows.end - rows.start);
+                self.text.clear(&mut pass);
+            }
+            self.images.draw(&mut pass, Layer::Background, width, &rows);
+            self.text.draw(&mut pass, 0..scene.areas);
+            self.images.draw(&mut pass, Layer::Cells, width, &rows);
+            self.text.draw(&mut pass, scene.areas..scene.top);
+            self.images.draw(&mut pass, Layer::Text, width, &rows);
+            self.text.draw(&mut pass, scene.top..scene.quads.len());
+        }
         if let Some(effects) = &mut self.effects {
-            effects.draw(gpu, &mut encoder, moment, scene.scanline, target);
+            effects.draw(gpu, &mut encoder, moment, scene, changed, target);
         }
         gpu.queue.submit([encoder.finish()]);
     }
 }
 
+/// Starts the pass that draws everything in front of the background, on an empty picture or on
+/// the last one.
+fn begin<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    scene: &Scene<'_>,
+    target: &wgpu::TextureView,
+    empty: bool,
+) -> wgpu::RenderPass<'a> {
+    let [r, g, b, a] = scene.clear_color();
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("text"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: if empty {
+                    wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+                } else {
+                    wgpu::LoadOp::Load
+                },
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
 /// Draws only the text, as a reference for comparisons.
 pub fn draw_plain(
     gpu: &Gpu,
-    scene: &Scene,
+    scene: &Scene<'_>,
     glyphs: &mut Glyphs,
     size: (u32, u32),
     target: &wgpu::TextureView,
@@ -224,7 +291,12 @@ pub fn draw_plain(
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    TextPass::new(gpu, PICTURE).draw(gpu, &mut encoder, scene, glyphs, size, target);
+    let mut text = TextPass::new(gpu, PICTURE);
+    text.prepare(gpu, scene, glyphs, size);
+    text.draw(
+        &mut begin(&mut encoder, scene, target, true),
+        0..scene.quads.len(),
+    );
     gpu.queue.submit([encoder.finish()]);
 }
 
@@ -242,7 +314,9 @@ impl Offscreen {
             gpu,
             PICTURE,
             size,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
         );
         Self {
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),

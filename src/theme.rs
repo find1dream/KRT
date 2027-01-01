@@ -77,6 +77,11 @@ impl Theme {
         }
     }
 
+    /// The colour of the phosphor if everything is shown in its light.
+    pub fn only_color(&self) -> Option<[u8; 3]> {
+        (self.mode == ScreenMode::Mono).then_some(self.phosphor)
+    }
+
     pub fn opacity(&self) -> f32 {
         self.opacity
     }

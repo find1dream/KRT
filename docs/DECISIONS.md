@@ -27,7 +27,7 @@
    without scanning system fonts; they are scanned only when a glyph is missing or the
    user configures a family. Chinese/Japanese glyphs come from system fonts, ordered by
    locale so each language gets its own glyph shapes.
-7. **Emoji are drawn in the text colour** from the glyph's coverage. This fits a phosphor
+7. (Replaced by 62.) **Emoji are drawn in the text colour** from the glyph's coverage. This fits a phosphor
    screen and keeps one single-channel atlas.
 8. **OSC 52 can write but not read the clipboard.** Reading would let any program or
    remote host take clipboard contents.
@@ -72,7 +72,7 @@
     publication.
 24. **The banner is not shown with `-e`** or for screens it does not fit on.
 25. **The afterglow uses 16-bit float textures.** With 8 bits the loss per frame at 240 Hz was
-    rounded away and ghosts stayed. Cost: about 130 MB instead of 65 MB of graphics memory on
+    rounded away and ghosts stayed. Cost: about 66 MB instead of 33 MB of graphics memory on
     a 4K monitor, only while persistence is on.
 26. **A lost GPU is opened again in the same window**, so the session survives. There is no
     automatic test, because losing a device needs a hook in the program: it was checked by
@@ -94,7 +94,8 @@
     at 120 Hz. Two unit tests in `frame.rs` demanded a frame at every refresh and were changed
     for this reason.
 31. **Power saving is one switch in the configuration.** It keeps the effects that need a single
-    cheap pass (curvature, scanlines, vignette). It does not follow the battery by itself.
+    cheap pass (curvature, scanlines, vignette). It follows the battery if asked
+    to, see 51.
 32. **The font thread draws the newest request first, skips stale ones and keeps at most 4096
     waiting.** A file full of characters that no font has delayed everything after it for most
     of a minute. Glyphs that were given up are asked for again when they are next drawn. The
@@ -145,3 +146,82 @@
     Unlike in kitty, inserted and deleted lines move images like other scrolling between
     margins, and the two screens share images; commands only delete placements on the
     current one.
+46. **An opaque image without a name replaces one in the same place.** mpv sends every frame of
+    a video like that; kitty keeps them all until its limit, which took 450 MB here and drew
+    all of them for each frame.
+47. **Images are drawn together with the text**, before the effects, so that scanlines, glow and
+    afterglow need no special case. Only images in view have a texture. Shrunk images are
+    averaged in the shader, up to 8x8 pixels, which needs no mipmaps for each video frame.
+48. **Every frame of an animation is kept complete**, not as the difference to another one.
+    That is simpler and makes showing any frame cheap; all frames together may take
+    512 MB, for example 280 frames of 800x600, and one image has at most 4096. What does not fit
+    gets `ENOSPC`; other images are only removed for it if they are animations that are not
+    displayed. Small commands that
+    change large frames share the allowance for decompression.
+49. **Animations only run while their image is visible**, and nothing is drawn for them
+    otherwise. Frames are skipped if they are less than 0.1 s late; after a longer break the
+    animation goes on where it was. Deleting frames never deletes the image, as the
+    specification only mentions the frames.
+50. **The configuration is read again when its file changes**, without a key or signal for it.
+    inotify watches the directories of the file and of what it links to, because editors and
+    home-manager replace files. A mistake keeps the old settings and is shown in the window
+    title, as KRT has no other place for messages. If `~/.config/krt` does not exist when the
+    window opens, it is not watched.
+51. **`power_saving = "battery"`** follows the kernel: a battery with the status
+    `Discharging`, read again after each kernel event about power supplies. That needs no
+    service such as UPower and no timer. Not tested on a laptop yet, only with copies of the
+    files.
+52. **`rustix` is a direct dependency** for inotify and kernel events. It was in the program
+    already, through winit, and its interface is safe. `notify` would add several crates.
+53. **Only changed rows are drawn.** Every frame is compared with the previous one, and each pass
+    is limited to the rows that can be different, widened by the reach of the blur and the
+    curvature. The finished picture is kept and copied to the window, where the system allows
+    that; noise and flicker change everything and are drawn directly. A test compares partial
+    with full drawing. Measured with software rendering and small changes five times per
+    second: 147 instead of 1090 ms of processor time per second with the default effects, 25
+    instead of 146 ms without afterglow. On an RTX 5080 no difference was measurable, neither in
+    processor time nor in GPU memory.
+54. **Limits for drawing images.** For one frame, images are read at most 96 times per pixel of the
+    window; if there are more on top of each other, the lowest are missing. An image that the GPU
+    has no memory for is not shown, instead of counting as a failure of the GPU. Textures of up to
+    64 MB stay on the GPU while their images are out of view.
+55. **The cursor, selected text and text that is being composed stay visible on images.** The first
+    two are above images below the text, the last one is above all of them.
+56. **`machine` only replaces defaults.** What the file sets itself is stronger, so a machine can
+    be a starting point. The looks were chosen by eye and do not claim to be measured.
+57. **The animation never delays a program.** It runs beside everything else when the window opens.
+    When it closes, the program is already gone or is hung up 0.26 s later; closing a second time
+    ends at once. Without effects, while saving power or when the window cannot be seen there is
+    none.
+58. **A match becomes the selection**, so it needs no display of its own and can be copied. The
+    bar is drawn over a row and never reaches the program. Capital letters only matter if there
+    are some in what is looked for.
+59. **Only `https`, `http` and `mailto` addresses are opened**, with `xdg-open` and only by Ctrl
+    and a click. Programs, also on other computers, decide where links lead; `file:` could start
+    something here. The bar shows the real address first, as the text may say something else.
+    Chinese and Japanese characters end an address, since they often follow without a space.
+60. **Mistakes in the configuration are quoted in the title of the window, but not in the log.**
+    The title is where the user sees them; the file may contain what does not belong in a log.
+61. **Running out of GPU memory for images has no automatic test.** It was tried once with a memory
+    budget of wgpu: the image was refused and the GPU stayed usable. How much memory is left
+    depends on the computer, so a test would fail by chance.
+62. **Colour emoji are in the glyph atlas as four separate channels**, next to each other. That
+    needs no second texture, which would take 16 MB although most screens have no emoji. Fonts
+    with "emoji" in their name come first for characters that are pictures by default.
+63. **Addresses show whose they are, and only what is visible opens.** Programs in the terminal are
+    not trusted. Addresses with a name before the host (`https://bank.example@evil.example`),
+    with a backslash are not links, nor are mail addresses with anything but the recipient. A long address is
+    shortened so that the host stays. A click opens an address only if the last picture showed
+    it. Addresses of programs use at most 32 MB, later ones are plain text then.
+64. **Searching takes turns with everything else**, 5 ms at a time, and compares each character a
+    constant number of times. Before, a history of a million lines made from unfortunate text
+    could block the window for a minute.
+65. **Two kinds of queues have no bound in the channel itself.** Input for the program is limited
+    by its size in bytes instead, and the writer only waits for the program. Glyph requests are
+    limited by the font thread, which drops old ones, and by the cells on the screen.
+66. **`term` and `graphics` use types of each other.** Images are part of the text they are in, so
+    a border between them would mostly consist of conversions.
+67. **Images on the alternate screen do not move when the window changes its size.** Full-screen
+    programs draw everything again then. A review suggested to move them like the text; the test
+    `the_alternate_screen_does_not_move_images_on_resize` states the opposite on purpose: moving
+    would delete images of programs that only draw their text again.

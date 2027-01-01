@@ -25,6 +25,13 @@ With `mode = "color"` programs keep their colours and the phosphor is used for p
 |---|---|---|
 | ![Program colours with amber](image/color-amber.png) `"amber"` | ![Program colours with green](image/color-green.png) `"green"` | ![Program colours with white](image/color-white.png) `"white"` |
 
+`machine` imitates a screen of the past, with everything still adjustable:
+
+| | | |
+|---|---|---|
+| ![IBM 3278](image/machine-ibm3278.png) `"ibm3278"` | ![DEC VT100](image/machine-vt100.png) `"vt100"` | ![DEC VT220](image/machine-vt220.png) `"vt220"` |
+| ![Apple II monitor](image/machine-apple2.png) `"apple2"` | ![IBM 5153](image/machine-ibm5153.png) `"ibm5153"` | ![Trinitron](image/machine-trinitron.png) `"trinitron"` |
+
 ## Features
 
 - **The look**: curved glass, scanlines, glow, afterglow and darker corners; noise and
@@ -33,8 +40,12 @@ With `mode = "color"` programs keep their colours and the phosphor is used for p
   into brightness or kept as they are.
 - **A full terminal**: 24-bit colour, mouse, scrollback that reflows when the window is
   resized, selection, clipboard (also over SSH through OSC 52) and bracketed paste.
-- **Chinese and Japanese**: wide characters, system fonts chosen by locale, and input methods
+- **Images and video on the phosphor**: programs such as `yazi`, `timg`, `kitten icat`,
+  `chafa -f kitty` and `mpv --vo=kitty` draw real pictures, with scanlines and glow. They use
+  the kitty graphics protocol.
+- **Chinese, Japanese and emoji**: wide characters, system fonts chosen by locale, and input methods
   such as fcitx and IBus with the text shown at the cursor while you type it.
+- **Finding things**: search the screen and its history, and open addresses with Ctrl and a click.
 - **Light**: one program without a runtime, and no redrawing while nothing changes.
 - **Careful**: no `unsafe` code in this repository, no terminal contents in logs, and programs
   cannot read your clipboard.
@@ -104,12 +115,15 @@ A banner greets you for a second when KRT starts a shell; any key skips it.
 | Shift+Insert, middle click | Paste the clipboard, paste the selection |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Text size |
 | Shift+PageUp/PageDown/Home/End | Scroll |
+| Ctrl+Shift+F | Search; Enter and Up go to older matches, Down to newer ones, Esc ends it |
+| Ctrl+click | Open an address (Ctrl+Shift+click while a program uses the mouse) |
 | Double click, triple click | Select a word, a line |
 | Shift+mouse | Select text while a program uses the mouse |
 
 ## Configure
 
-Copy [`config.example.toml`](assets/config.example.toml) to `~/.config/krt/config.toml`. Every
+Copy [`config.example.toml`](assets/config.example.toml) to `~/.config/krt/config.toml`.
+Changes take effect as soon as you save the file; a mistake is shown in the window title. Every
 effect has a strength from 0 to 1 and can be turned off:
 
 ```toml
@@ -129,20 +143,27 @@ scanlines = 0.2
 | `glow` | 0.5 | Light around bright text |
 | `persistence` | 0.3 | Old text fades instead of disappearing |
 | `vignette` | 0.3 | Darker corners |
+| `mask` | 0 | Red, green and blue stripes of a colour tube |
 | `noise` | 0 | Moving grain; redraws the screen all the time |
 | `flicker` | 0 | Unsteady brightness; redraws the screen all the time |
 
-To save power, for example on a laptop, set `power_saving = true` at the top of the file. It
-turns off persistence, glow, noise and flicker and draws at most 30 pictures per second while
+`machine = "vt220"` at the top of the file changes these defaults; remove the lines it should decide
+from your file. The picture opens with the window and collapses when it closes, unless you set
+`animation = false`.
+
+To save power, set `power_saving = true` at the top of the file, or `"battery"` to do so only
+while a laptop runs on its battery. It turns off persistence, glow, noise and flicker and draws at most 30 pictures per second while
 there is output. Without it, the fading text is drawn 30 times per second for about a third of
 a second after each change; then nothing is drawn until something changes again.
 
-The same file sets the shell, font, window size, scrollback and banner.
+The same file sets the shell, font, window size, scrollback and banner. Except for the font, these
+apply to new windows.
 
 ### Transparency
 
 With `opacity = 0.8` under `[screen]` the desktop shines through the glass. Text and glow stay
-as bright as before, and cells with a background colour of their own stay opaque.
+as bright as before, and cells with a background colour of their own stay opaque. Under X11, changing
+it from 1 needs a new window.
 
 Blurring what is behind the window is up to the desktop. KDE does it without further settings;
 niri 26.04 or newer needs a rule in its configuration:
@@ -159,8 +180,9 @@ window-rule {
 
 ## Limits
 
-KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, inline images,
-colour emoji (they take the text colour) or blinking text. Windows and macOS are not
+KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, sixel
+images or blinking text, and emoji made of several characters, such as flags, are shown as their
+parts. Windows and macOS are not
 supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.

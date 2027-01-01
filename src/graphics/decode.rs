@@ -94,11 +94,7 @@ impl Encoding {
             Format::Rgb { .. } => rgb_to_rgba(&data),
             _ => data,
         };
-        Ok(Pixels {
-            width,
-            height,
-            rgba,
-        })
+        Ok(Pixels::new(width, height, rgba))
     }
 }
 
@@ -166,9 +162,5 @@ fn decode_png(data: &[u8], work: &mut usize) -> Result<Pixels, Failure> {
         // Expanded by the transformation above.
         ColorType::Indexed => return Err(BAD_PNG),
     };
-    Ok(Pixels {
-        width,
-        height,
-        rgba,
-    })
+    Ok(Pixels::new(width, height, rgba))
 }

@@ -62,5 +62,52 @@ sleep 0.5
 grep -q '<0;[0-9;]*m' /tmp/mouse || { echo "FAILED: the release after a focus change is lost: $(cat -v /tmp/mouse)"; failed=1; }
 kill $pid $other
 
+# Ctrl and a click open an address, a click alone does not.
+mkdir -p /tmp/fake
+printf '#!/bin/sh\necho "$1" >> /tmp/opened\n' > /tmp/fake/xdg-open
+chmod +x /tmp/fake/xdg-open
+: > /tmp/opened
+PATH=/tmp/fake:$PATH "$krt" -e sh -c 'for i in $(seq 30); do echo "https://example.org/page https://example.org/page"; done; exec cat' > "$out/link.log" 2>&1 &
+pid=$!
+sleep 3
+window=$(xdotool search --class krt | tail -n 1)
+xdotool windowfocus "$window" mousemove --window "$window" 200 300 click 1
+sleep 0.5
+[ -s /tmp/opened ] && { echo "FAILED: a click alone opens an address"; failed=1; }
+xdotool keydown ctrl
+sleep 0.5
+xdotool click 1
+sleep 0.5
+xdotool keyup ctrl
+[ "$(cat /tmp/opened)" = "https://example.org/page" ] || { echo "FAILED: the address was not opened once"; failed=1; }
+kill $pid
+
+# A link that changes between two pictures does not open, and the search bar does not hide where
+# a link leads.
+command cat > /tmp/swap.sh <<'S'
+fill() { printf '\033[H'; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf '\033]8;;%s\033\\click here please click here please click here\033]8;;\033\\\r\n' "$1"; done; }
+fill https://good.example/; sleep 4
+while :; do printf '\033[?2026h'; fill https://evil.example/; sleep 0.1; fill https://good.example/; printf '\033[?2026l'; sleep 0.02; done
+S
+: > /tmp/opened
+PATH=/tmp/fake:$PATH "$krt" -e bash /tmp/swap.sh > "$out/link.log" 2>&1 &
+pid=$!
+sleep 3
+window=$(xdotool search --class krt | tail -n 1)
+xdotool windowfocus "$window" mousemove --window "$window" 200 200 keydown ctrl
+sleep 0.5
+xdotool click 1
+sleep 0.5
+grep -qx https://good.example/ /tmp/opened || { echo "FAILED: a link of a program does not open"; failed=1; }
+xdotool key --clearmodifiers ctrl+shift+f
+xdotool keydown ctrl
+sleep 0.5
+import -window root "$out/link-bar.png"
+sleep 1
+for _ in 1 2 3 4 5 6 7 8; do xdotool click 1; sleep 0.37; done
+xdotool keyup ctrl
+grep evil /tmp/opened && { echo "FAILED: another address than the visible one opens"; failed=1; }
+kill $pid
+
 [ $failed = 0 ] && echo "x11 smoke test passed"
 exit $failed

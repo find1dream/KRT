@@ -26,7 +26,7 @@ fn image(width: usize, height: usize, keys: &str) -> String {
 fn shown(term: &Terminal) -> Vec<(i32, isize, usize, u32, u32)> {
     let pictures = term.pictures();
     pictures
-        .map(|p| (p.z, p.row, p.col, p.cols, p.rows))
+        .map(|p| (p.z, p.row, p.col as usize, p.cols, p.rows))
         .collect()
 }
 
@@ -71,7 +71,7 @@ fn an_image_takes_the_cells_it_needs() {
 #[test]
 fn impossible_placements_are_refused() {
     let mut term = terminal(20, 10, 0);
-    for keys in ["x=20", "y=40", "c=4000000000", "r=4000000000", "U=1", "P=3"] {
+    for keys in ["x=20", "y=40", "c=4000000000", "r=4000000000", "U=2", "P=3"] {
         term.feed(image(20, 40, &format!("i=5,{keys}")).as_bytes());
         assert!(replies(&mut term).contains("EINVAL"), "{keys}");
         assert_eq!(shown(&term), [], "{keys}");
@@ -549,6 +549,36 @@ fn placing_below_the_margins_does_not_scroll() {
     assert!(term.screen_text().starts_with("top"));
 }
 
+/// This is how mpv plays videos: otherwise every frame would be kept and drawn.
+#[test]
+fn a_nameless_picture_that_covers_another_replaces_it() {
+    let rgba = |alpha: u8, keys: &str| {
+        let data = encode(&[9, 9, 9, alpha]);
+        format!("\x1b_Ga=T,f=32,s=1,v=1,C=1,{keys};{data}\x1b\\")
+    };
+    // The second of two pictures, and how many are left.
+    for (second, count) in [
+        (rgba(255, "c=3,r=2"), 1),
+        (image(5, 5, "C=1,c=3,r=2"), 1),
+        (rgba(254, "c=3,r=2"), 2),
+        (rgba(255, "c=3,r=1"), 2),
+        (rgba(255, "c=2,r=2"), 2),
+        (rgba(255, "c=3,r=2,X=1"), 2),
+        (rgba(255, "c=3,r=2,z=1"), 2),
+        (rgba(255, "c=3,r=2,i=3"), 2),
+        (format!("\x1b[2C{}", rgba(255, "c=3,r=2")), 2),
+    ] {
+        let mut term = terminal(20, 10, 0);
+        term.feed(format!("{}{second}", rgba(200, "c=3,r=2")).as_bytes());
+        assert_eq!(term.picture_count(), count, "{second:?}");
+        assert_eq!(term.images().len(), count, "{second:?}");
+        // An image with a name can be used again.
+        let mut term = terminal(20, 10, 0);
+        term.feed(format!("{}{second}", rgba(200, "c=3,r=2,i=9")).as_bytes());
+        assert_eq!(term.picture_count(), 2, "{second:?}");
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Text(String),
@@ -589,7 +619,7 @@ proptest! {
                 for picture in term.pictures() {
                     let mark = char::from_u32(0x100 + picture.z as u32).unwrap();
                     let row = usize::try_from(picture.row).unwrap();
-                    let cell = term.view_row(row).cells.get(picture.col);
+                    let cell = term.view_row(row).cells.get(picture.col as usize);
                     prop_assert_eq!(cell.map(|cell| cell.c), Some(mark));
                     found += usize::from(row == 0 || term.view_offset() == 0);
                 }
@@ -603,4 +633,174 @@ proptest! {
             term.scroll_view(isize::MIN);
         }
     }
+}
+
+// ----- Placeholders -----
+
+/// A virtual placement of a 40x20 image, 4 columns and 2 rows: shown 40x20, 10 pixels below
+/// the top.
+fn virtual_image(id: u32) -> String {
+    image(40, 20, &format!("i={id},U=1,c=4,r=2,q=2"))
+}
+
+const RESET: &str = "\x1b[m";
+
+#[test]
+fn placeholders_show_their_part_of_an_image() {
+    let mut term = terminal(20, 6, 10);
+    term.feed(virtual_image(42).as_bytes());
+    assert_eq!(at(&term), (0, 0), "nothing is displayed yet");
+    assert_eq!(term.pictures().count(), 0);
+    let row =
+        |mark: char| format!("\x1b[38;5;42m\u{10EEEE}{mark}\u{10EEEE}\u{10EEEE}\u{10EEEE}{RESET}");
+    term.feed(format!("\x1b[2;3H{}\x1b[3;3H{}", row('\u{305}'), row('\u{30D}')).as_bytes());
+    let pictures: Vec<_> = term.pictures().collect();
+    assert_eq!(pictures.len(), 2, "one for each row");
+    for (index, picture) in (0u32..).zip(&pictures) {
+        assert_eq!((picture.row, picture.col), (1, 2));
+        assert_eq!(picture.kept, index..index + 1);
+        assert_eq!(picture.kept_cols, 0..4);
+        assert_eq!((picture.offset, picture.size), ([0.0, 10.0], [40.0, 20.0]));
+    }
+
+    // They are text: they move, and are erased with it, and not by graphics commands.
+    term.feed(b"\x1b_Ga=d\x1b\\\x1b_Ga=d,d=c\x1b\\\x1b[6;1H\n");
+    assert_eq!(term.pictures().next().map(|picture| picture.row), Some(0));
+    term.feed(b"\x1b[2;3H\x1b[1X");
+    // The others took their values from the erased one, and count from zero now.
+    let second = term
+        .pictures()
+        .last()
+        .map(|picture| (picture.col, picture.kept_cols));
+    assert_eq!(second, Some((3, 0..3)));
+    assert!(!term.screen_text().contains('\u{10EEEE}'));
+    term.feed(b"\x1b_Ga=d,d=i,i=42\x1b\\");
+    assert_eq!(term.pictures().count(), 0);
+}
+
+#[test]
+fn placeholders_name_an_image_and_a_placement() {
+    let place = |color: &str| {
+        let mut term = terminal(20, 6, 0);
+        let id = 0x0201_0305;
+        term.feed(virtual_image(id).as_bytes());
+        term.feed(format!("\x1b_Ga=p,U=1,i={id},p=7,c=2,r=1,q=2\x1b\\").as_bytes());
+        // 2 is the high byte of the id.
+        term.feed(format!("\x1b[{color}m\u{10EEEE}\u{305}\u{305}\u{30E}").as_bytes());
+        let first = term.pictures().next();
+        first.map(|picture| (picture.cols, picture.rows))
+    };
+    assert_eq!(place("38;2;1;3;5"), Some((2, 1)), "any");
+    assert_eq!(place("38;2;1;3;5;58;5;7"), Some((2, 1)));
+    assert_eq!(place("38;2;1;3;5;58;2;0;0;7"), Some((2, 1)));
+    assert_eq!(place("38;2;1;3;5;58:5:8"), None, "no such placement");
+    assert_eq!(place("38;2;1;3;5;58;5;8;59"), Some((2, 1)));
+    assert_eq!(place("38;2;1;3;6"), None, "no such image");
+    assert_eq!(place("39"), None);
+}
+
+#[test]
+fn placeholders_outside_of_the_image_are_blank() {
+    let mut term = terminal(20, 6, 0);
+    term.feed(virtual_image(1).as_bytes());
+    // Row 2 and column 4 do not exist.
+    term.feed("\x1b[38;5;1m\u{10EEEE}\u{30E}\r\n\u{10EEEE}\u{305}\u{33D}".as_bytes());
+    assert_eq!(term.pictures().count(), 0);
+    // More columns than the image has: only part of it is shown.
+    term.feed("\r\n\u{10EEEE}\u{305}\u{310}\u{10EEEE}\u{10EEEE}".as_bytes());
+    let kept: Vec<_> = term.pictures().map(|picture| picture.kept_cols).collect();
+    assert_eq!((kept.len(), kept[0].clone()), (1, 3..4));
+}
+
+#[test]
+fn placeholders_keep_their_part_when_rewrapped() {
+    let mut term = terminal(8, 6, 10);
+    term.feed(virtual_image(1).as_bytes());
+    let text = format!("ab\x1b[38;5;1m{}{RESET}", "\u{10EEEE}".repeat(4));
+    term.feed(text.as_bytes());
+    term.resize(Size::new(4, 6));
+    let parts: Vec<_> = term
+        .pictures()
+        .map(|p| (p.row, p.col, p.kept_cols.clone()))
+        .collect();
+    assert_eq!(parts, [(0, 2, 0..2), (1, -2, 2..4)]);
+}
+
+#[test]
+fn wide_images_survive_rewrapping() {
+    let mut term = terminal(400, 6, 10);
+    term.feed(image(40, 20, "i=1,U=1,c=400,r=2,q=2").as_bytes());
+    term.feed(format!("\x1b[38;5;1m{}{RESET}", "\u{10EEEE}".repeat(400)).as_bytes());
+    for cols in [350, 150] {
+        term.resize(Size::new(cols, 6));
+        let parts: Vec<_> = term.pictures().map(|p| p.kept_cols.clone()).collect();
+        let cols = cols as u32;
+        let expected: Vec<_> = (0..400u32)
+            .step_by(cols as usize)
+            .map(|start| start..(start + cols).min(400))
+            .collect();
+        assert_eq!(parts, expected);
+    }
+}
+
+#[test]
+fn virtual_images_are_used_and_deleted_by_name_only() {
+    for (keys, left) in [
+        ("d=A", 1),
+        ("d=Z,z=0", 1),
+        ("d=I,i=1", 0),
+        ("d=R,x=1,y=3", 0),
+        ("d=I,i=1,p=7", 1),
+        ("d=I,i=1,p=5", 0),
+    ] {
+        let mut term = terminal(8, 6, 10);
+        let image = image(40, 20, "i=1,p=5,U=1,c=4,r=2,q=2");
+        term.feed(format!("{image}\x1b_Ga=d,{keys}\x1b\\").as_bytes());
+        assert_eq!(term.images().len(), left, "{keys}");
+    }
+    let mut term = terminal(8, 6, 10);
+    term.feed(image(5, 5, "U=1").as_bytes());
+    assert_eq!(term.images().len(), 0, "nothing can refer to it");
+}
+
+#[test]
+fn only_visible_images_are_animated() {
+    use std::time::{Duration, Instant};
+
+    let mut term = terminal(20, 4, 10);
+    let frame = encode(&[0, 0, 0, 255]);
+    term.feed(format!("\x1b_Ga=T,i=1,s=1,v=1,q=2;{frame}\x1b\\").as_bytes());
+    term.feed(format!("\x1b_Ga=f,i=1,s=1,v=1,z=10,q=2;{frame}\x1b\\").as_bytes());
+    let now = Instant::now();
+    assert_eq!(term.animate(now), None, "not started");
+    term.feed(b"\x1b_Ga=a,i=1,r=1,z=10,s=3\x1b\\");
+    term.take_dirty();
+    let second = now + Duration::from_millis(10);
+    assert_eq!(term.animate(now), Some(second));
+    assert!(!term.take_dirty(), "still the same frame");
+    assert_eq!(
+        term.animate(second),
+        Some(second + Duration::from_millis(10))
+    );
+    assert!(term.take_dirty());
+
+    term.feed(b"\n\n\n\n\n\n");
+    term.take_dirty();
+    assert_eq!(term.animate(second + Duration::from_millis(10)), None);
+    assert!(!term.take_dirty(), "it is out of view");
+}
+
+#[test]
+fn marks_after_a_resize_still_count() {
+    let mut term = terminal(20, 6, 10);
+    term.feed(image(40, 40, "i=1,U=1,c=4,r=2,q=2").as_bytes());
+    term.feed("\x1b[38;5;1m\u{10EEEE}".as_bytes());
+    term.resize(Size::new(19, 6));
+    // Row 1, column 2.
+    term.feed("\u{30D}\u{30E}".as_bytes());
+    let parts: Vec<_> = term
+        .pictures()
+        .map(|p| (p.kept.clone(), p.kept_cols.clone()))
+        .collect();
+    assert_eq!(parts, [(1..2, 2..3)]);
 }

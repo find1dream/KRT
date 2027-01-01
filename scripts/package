@@ -1,0 +1,24 @@
+#!/bin/sh
+# Builds the archive for people without Nix or Rust: dist/krt-VERSION-x86_64-linux.tar.gz.
+# An older distribution than the development image, as the program needs at least its glibc.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
+name=krt-$version-$(uname -m)-linux
+mkdir -p "$root/dist"
+podman run --rm --init \
+    --cpus "${KRT_DEV_CPUS:-2}" \
+    --security-opt label=disable \
+    -v "$root:/work:ro" \
+    -v "$root/dist:/dist" \
+    -w /work \
+    -e CARGO_TARGET_DIR=/target \
+    docker.io/library/rust:1.99-slim-bookworm sh -euc "
+        cargo build --release --locked
+        mkdir /tmp/$name
+        cp /target/release/krt README.md LICENSE assets/config.example.toml \
+            assets/linux/krt.desktop assets/linux/krt.svg /tmp/$name
+        cp assets/fonts/3270-LICENSE.txt /tmp/$name
+        tar -C /tmp --owner 0 --group 0 -czf /dist/$name.tar.gz $name
+    "
+echo "dist/$name.tar.gz"

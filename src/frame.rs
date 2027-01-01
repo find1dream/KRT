@@ -42,8 +42,7 @@ pub struct FrameClock {
 impl FrameClock {
     pub fn new(effects: &Effects) -> Self {
         Self {
-            // After six times the fade time less than one brightness step is left.
-            glow_time: 6 * fade_time(effects.persistence),
+            glow_time: glow_time(effects.persistence),
             animated: effects.noise.is_on() || effects.flicker.is_on(),
             limited: false,
             changed: true,
@@ -82,6 +81,18 @@ impl FrameClock {
         }
     }
 
+    /// When to look again, if a picture that moves needs another frame at `next`. Nothing if a
+    /// frame is needed now or nothing happens.
+    pub fn next_look(&self, next: Option<Instant>) -> Option<Instant> {
+        match self.wake() {
+            Wake::Idle => next,
+            // What changes until then is in that frame as well.
+            Wake::At(at) if self.changed => Some(at),
+            Wake::At(at) => Some(next.map_or(at, |next| next.min(at))),
+            Wake::Now => None,
+        }
+    }
+
     pub fn wake(&self) -> Wake {
         let Some(last) = self.last_frame else {
             return Wake::Now;
@@ -94,6 +105,11 @@ impl FrameClock {
             Wake::Idle
         }
     }
+}
+
+/// Time after which nothing is left of the afterglow: less than one step of brightness.
+pub fn glow_time(persistence: Level) -> Duration {
+    6 * fade_time(persistence)
 }
 
 /// Time in which the afterglow fades to about a third.
@@ -115,6 +131,24 @@ mod tests {
     }
 
     const FRAME: Duration = Duration::from_millis(16);
+
+    #[test]
+    fn nothing_else_matters_once_a_frame_is_due() {
+        let mut clock = self::clock(0.0, 0.0).limited(true);
+        let now = Instant::now();
+        clock.begin(now);
+        let (soon, due) = (now + Duration::from_millis(1), now + FRAME_INTERVAL);
+        assert_eq!(clock.next_look(None), None);
+        assert_eq!(clock.next_look(Some(soon)), Some(soon));
+        clock.changed();
+        assert_eq!(clock.next_look(Some(soon)), Some(due));
+
+        let mut clock = self::clock(0.3, 0.0);
+        clock.begin(due);
+        // It fades, but another picture may come first.
+        assert_eq!(clock.next_look(Some(due)), Some(due));
+        assert_eq!(clock.next_look(None), Some(due + FRAME_INTERVAL));
+    }
 
     #[test]
     fn the_first_frame_is_always_needed() {
