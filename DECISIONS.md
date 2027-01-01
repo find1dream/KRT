@@ -67,8 +67,9 @@
 22. **A clipboard owner that never answers costs one waiting thread.** arboard has no
     timeout. Each paste has its own thread, at most 8 wait at once, and answers that come
     after 3 seconds are ignored. Copying is separate and never waits for other programs.
-23. **`?1049h` on the alternate screen clears it again.** A reviewer flagged this; it was kept
-    from knowledge of xterm and not compared with a running xterm.
+23. **`?1049h` on the alternate screen clears it again.** Checked in the source of xterm 398: it clears
+    the screen after every `?1049h`. The code did not do this until the review before
+    publication.
 24. **The banner is not shown with `-e`** or for screens it does not fit on.
 25. **The afterglow uses 16-bit float textures.** With 8 bits the loss per frame at 240 Hz was
     rounded away and ghosts stayed. Cost: about 130 MB instead of 65 MB of graphics memory on
@@ -88,3 +89,23 @@
     and theme, 260 in total) 250 of 254 usable mutants were caught. Three of the other four
     have tests now; the last one (`col > 0` in `add_mark`) cannot change the behaviour, as the
     first column never holds the right half of a character.
+30. **The afterglow is drawn 30 times per second**, not at the rate of the monitor, to save
+    power; changes still show at once. Requested by the user after measuring the real window
+    at 120 Hz. Two unit tests in `frame.rs` demanded a frame at every refresh and were changed
+    for this reason.
+31. **Power saving is one switch in the configuration.** It keeps the effects that need a single
+    cheap pass (curvature, scanlines, vignette). It does not follow the battery by itself.
+32. **The font thread draws the newest request first, skips stale ones and keeps at most 4096
+    waiting.** A file full of characters that no font has delayed everything after it for most
+    of a minute. Glyphs that were given up are asked for again when they are next drawn. The
+    test `glyphs_of_an_old_size_are_not_delivered` waited for one notification per request,
+    also for the stale one, which now may never be drawn; it waits for the current glyph
+    instead and still demands that no other one arrives.
+33. **Any GPU error replaces the connection**, like a lost GPU. wgpu otherwise ends the
+    program, and a surface that could not be configured must not be used at all.
+    KRT gives up after five connections in a row that did not show a single picture. Like for
+    26 there is no automatic test of the recovery itself; a reviewer checked it in a headless
+    sway session with injected faults. `tests/gpu_error.rs` covers the error report.
+34. **The history may have up to four times its limit in rows after rewrapping**, because those
+    rows are shorter. Otherwise making a window narrow for a moment deletes old lines. It
+    never has more cells than the limit allows for full rows, so memory stays bounded.

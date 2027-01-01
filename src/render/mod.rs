@@ -5,6 +5,8 @@ mod effects;
 mod scene;
 mod text;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tracing::{info, warn};
@@ -40,6 +42,8 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// An error or loss was reported. Using a surface afterwards can end the program.
+    failed: Arc<AtomicBool>,
 }
 
 impl Gpu {
@@ -72,6 +76,7 @@ impl Gpu {
                 adapter,
                 device,
                 queue,
+                failed: Arc::default(),
             })
         })
     }
@@ -82,13 +87,30 @@ impl Gpu {
         Self::open(&instance, None)
     }
 
-    /// Calls `report` from any thread when the GPU stops working, e.g. after a reset.
-    pub fn on_loss(&self, report: impl Fn() + Send + 'static) {
+    /// Calls `report` from any thread when the GPU stops working, e.g. after a reset, or
+    /// reports an error. Without this, wgpu ends the program on errors.
+    pub fn on_loss(&self, report: impl Fn() + Send + Sync + 'static) {
+        let failed = Arc::clone(&self.failed);
+        let report = Arc::new(move || {
+            failed.store(true, Ordering::Release);
+            report();
+        });
+        let report_error = Arc::clone(&report);
+        self.device
+            .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+                warn!(%error, "the GPU reported an error");
+                report_error();
+            }));
         self.device
             .set_device_lost_callback(move |reason, message| {
                 warn!(?reason, message, "the GPU connection is lost");
                 report();
             });
+    }
+
+    /// Whether this connection has to be replaced before drawing again.
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     pub fn max_texture_size(&self) -> u32 {

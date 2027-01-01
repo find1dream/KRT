@@ -21,12 +21,23 @@ pub struct Point {
     pub col: usize,
 }
 
+/// How many times more rows than the limit the history may have after rewrapping. They never
+/// take more memory than the limit allows for full rows.
+const MAX_REWRAP: usize = 4;
+
 #[derive(Debug)]
 pub struct Grid {
     size: Size,
     screen: VecDeque<Row>,
     history: VecDeque<Row>,
     history_limit: usize,
+    /// More than the limit while long lines are wrapped into more rows, so that making the
+    /// window narrow for a moment loses nothing.
+    capacity: usize,
+    /// Cells in the history.
+    history_cells: usize,
+    /// The widest this grid has been, which tells how many cells the limit stands for.
+    widest: usize,
     /// Rows that ever left the history. Together with the position in history this gives
     /// every row a number that never changes while the row exists.
     evicted: u64,
@@ -41,6 +52,9 @@ impl Grid {
                 .collect(),
             history: VecDeque::new(),
             history_limit,
+            capacity: history_limit,
+            history_cells: 0,
+            widest: size.cols(),
             evicted: 0,
         }
     }
@@ -78,6 +92,8 @@ impl Grid {
     pub fn clear_history(&mut self) {
         self.evicted += self.history.len() as u64;
         self.history.clear();
+        self.capacity = self.history_limit;
+        self.history_cells = 0;
     }
 
     /// Moves `region` up by `count` rows, filling with blanks. Rows leaving the top of the
@@ -119,11 +135,19 @@ impl Grid {
     }
 
     fn push_history(&mut self, row: Row) {
-        if self.history.len() == self.history_limit {
-            self.history.pop_front();
+        self.history_cells += row.cells.len();
+        self.history.push_back(row);
+        // One screen more, because rewrapping may push some of it into the history.
+        let max_cells = (self.history_limit + self.size.rows()).saturating_mul(self.widest);
+        while self.history.len() > self.capacity
+            || (self.history.len() > self.history_limit && self.history_cells > max_cells)
+        {
+            let Some(old) = self.history.pop_front() else {
+                break;
+            };
+            self.history_cells -= old.cells.len();
             self.evicted += 1;
         }
-        self.history.push_back(row);
     }
 
     /// Changes the size by cropping or padding, without moving text between rows.
@@ -221,6 +245,12 @@ impl Grid {
         for row in &mut self.screen {
             row.cells.resize(size.cols(), Cell::default());
         }
+        self.history_cells = 0;
+        self.widest = self.widest.max(size.cols());
+        self.capacity = out.len().clamp(
+            self.history_limit,
+            self.history_limit.saturating_mul(MAX_REWRAP),
+        );
         for row in out {
             if self.history_limit > 0 {
                 self.push_history(row);

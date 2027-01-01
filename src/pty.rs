@@ -38,6 +38,8 @@ pub enum PtyError {
         program: OsString,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error("{} is not a directory", .0.display())]
+    Directory(PathBuf),
     #[error("cannot start a thread")]
     Thread(#[from] std::io::Error),
     #[error("cannot resize the pseudo terminal")]
@@ -82,6 +84,12 @@ impl Pty {
         size: Size,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, PtyError> {
+        // The library would silently start in the home directory.
+        if let Some(directory) = &command.directory
+            && !directory.is_dir()
+        {
+            return Err(PtyError::Directory(directory.clone()));
+        }
         let pair = native_pty_system()
             .openpty(pty_size(size))
             .map_err(|error| PtyError::Open(error.into()))?;

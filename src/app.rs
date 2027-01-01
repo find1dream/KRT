@@ -34,6 +34,8 @@ const OUTPUT_BUDGET: Duration = Duration::from_millis(8);
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
 /// Least time between opening the GPU and opening it again, in case it keeps failing.
 const GPU_INTERVAL: Duration = Duration::from_secs(2);
+/// Attempts to open a GPU that never shows anything before giving up.
+const MAX_GPU_FAILURES: u32 = 5;
 /// Time between attempts to draw to a window that cannot be drawn to.
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -53,6 +55,8 @@ pub enum AppError {
     EventLoop(#[from] winit::error::EventLoopError),
     #[error("cannot create a window")]
     Window(#[from] winit::error::OsError),
+    #[error("the GPU keeps failing")]
+    Gpu,
 }
 
 /// Messages from other threads.
@@ -117,7 +121,7 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
     let _ = mailbox.0.set(event_loop.create_proxy());
 
     let mut app = App {
-        clock: FrameClock::new(&config.effects),
+        clock: FrameClock::new(&config.active_effects()).limited(config.power_saving),
         curvature: Curvature::new(config.effects.curvature),
         font_size: config.font.size,
         config,
@@ -135,6 +139,7 @@ pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
         gpu_number: 0,
         gpu_opened: Instant::now(),
         gpu_lost: false,
+        gpu_failures: 0,
         rescaled: false,
         failure: None,
         // Covers everything that happened before the event loop existed.
@@ -171,7 +176,6 @@ struct Pointer {
     right_half: bool,
     buttons: mouse::Buttons,
     /// The user is selecting text.
-    selecting: bool,
     last_click: Option<(Instant, Point, u8)>,
     /// Wheel movement that did not make up a whole line yet.
     wheel: mouse::Wheel,
@@ -199,6 +203,8 @@ struct App {
     gpu_opened: Instant,
     /// The GPU has to be opened again.
     gpu_lost: bool,
+    /// Connections in a row that did not show a single picture.
+    gpu_failures: u32,
     /// The scale of the monitor changed and the window did not get its new size yet.
     rescaled: bool,
     failure: Option<AppError>,
@@ -251,7 +257,7 @@ impl App {
                 gpu.clone(),
                 surface_config.format,
                 size,
-                self.config.effects,
+                self.config.active_effects(),
             ),
             layout: self.layout_for(size),
             window,
@@ -272,6 +278,12 @@ impl App {
         };
         let window = Arc::clone(&view.window);
         drop(view);
+        self.gpu_failures += 1;
+        if self.gpu_failures > MAX_GPU_FAILURES {
+            self.failure = Some(AppError::Gpu);
+            event_loop.exit();
+            return;
+        }
         match self.connect(window) {
             Ok(view) => {
                 self.view = Some(view);
@@ -353,7 +365,8 @@ impl App {
                             .set_title(if title.is_empty() { "KRT" } else { &title });
                     }
                 }
-                Event::SetClipboard(data) => match clipboard::decode_base64(&data) {
+                Event::SetClipboard { primary, data } => match clipboard::decode_base64(&data) {
+                    Some(text) if primary => self.clipboard.copy(Board::Primary, text),
                     Some(text) => self.clipboard.copy(Board::Clipboard, text),
                     None => debug!("ignored a malformed clipboard request"),
                 },
@@ -367,6 +380,12 @@ impl App {
             return;
         };
         let now = Instant::now();
+        if view.gpu.has_failed() {
+            // Its replacement is on the way.
+            self.clock.changed();
+            view.retry_at = Some(now + RETRY_INTERVAL);
+            return;
+        }
         let moment = Moment {
             // Wraps before f32 gets too coarse for 30 steps per second.
             seconds: (now - self.started).as_secs_f64().rem_euclid(3600.0) as f32,
@@ -436,6 +455,9 @@ impl App {
         // Reports a GPU that was lost during this frame. Without that, the window system might
         // never ask for another frame.
         let _ = view.gpu.device.poll(wgpu::PollType::Poll);
+        if !view.gpu.has_failed() {
+            self.gpu_failures = 0;
+        }
         if suboptimal {
             view.surface
                 .configure(&view.gpu.device, &view.surface_config);
@@ -598,7 +620,7 @@ impl App {
         let moved = at != self.pointer.at;
         self.pointer.at = at;
         self.pointer.right_half = right_half;
-        if self.pointer.selecting {
+        if self.pointer.buttons.selecting() {
             if y < 0.0 {
                 self.session.terminal.scroll_view(1);
             } else if y > 1.0 {
@@ -622,10 +644,11 @@ impl App {
             _ => return,
         };
         if state == ElementState::Released {
+            let selecting = self.pointer.buttons.selecting();
             if self.pointer.buttons.release(button) {
                 self.report_mouse(mouse::Action::Release(button));
             } else if button == mouse::Button::Left
-                && std::mem::take(&mut self.pointer.selecting)
+                && selecting
                 && let Some(text) = self.session.terminal.selected_text()
             {
                 self.clipboard.copy(Board::Primary, text);
@@ -651,7 +674,6 @@ impl App {
             _ => 1,
         };
         self.pointer.last_click = Some((now, self.pointer.at, clicks));
-        self.pointer.selecting = true;
         let kind = match clicks {
             1 => SelectionKind::Character,
             2 => SelectionKind::Word,

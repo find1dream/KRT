@@ -19,6 +19,7 @@ Old glass, fast shell.
   vignette, noise, flicker.
 - Monochrome phosphor mode (amber `#FFB000` by default, green `#33FF66`, or any colour)
   and full-colour mode.
+- `power_saving`: cheap effects only, at most 30 frames per second.
 - No redraw while nothing changes. Noise and flicker are off by default.
 - TOML configuration. Skippable power-on banner drawn by KRT, never sent through the PTY.
 - Development and checks run in podman. `flake.nix` packages the program for Nix.

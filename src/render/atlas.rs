@@ -105,6 +105,11 @@ impl Glyphs {
         let delivered = self.fonts.take_delivered();
         let any = !delivered.is_empty();
         for (key, glyph) in delivered {
+            let Some(glyph) = glyph else {
+                // The next picture with this character asks again.
+                self.slots.remove(&key);
+                continue;
+            };
             let placed = self.place(glyph);
             let used = self.slots.get(&key).map_or(0, |slot| slot.used);
             self.slots.insert(key, Slot { placed, used });
@@ -209,6 +214,33 @@ mod tests {
                 }
                 placed.push((x, y, w, h));
             }
+        }
+    }
+
+    /// More glyphs than the font thread keeps waiting: the first one is given up.
+    #[test]
+    fn given_up_glyphs_are_asked_for_again() {
+        let (sender, ready) = std::sync::mpsc::channel();
+        let notify = move || {
+            let _ = sender.send(());
+        };
+        let config = crate::config::FontConfig::default();
+        let mut glyphs = Glyphs::new(Fonts::new(&config, 20.0, notify).unwrap());
+        let key = |c| GlyphKey {
+            c,
+            bold: false,
+            italic: false,
+            wide: true,
+        };
+        glyphs.begin_frame();
+        for c in ['中'].into_iter().chain(('\u{f0000}'..).take(20_000)) {
+            glyphs.get(key(c));
+        }
+        let start = std::time::Instant::now();
+        while glyphs.get(key('中')).is_none() {
+            assert!(start.elapsed().as_secs() < 60, "never drawn");
+            let _ = ready.recv_timeout(std::time::Duration::from_secs(1));
+            glyphs.receive();
         }
     }
 

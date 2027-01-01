@@ -152,8 +152,9 @@ impl Fonts {
         }
     }
 
-    /// Glyphs that were pending and are now ready.
-    pub fn take_delivered(&mut self) -> Vec<(GlyphKey, Glyph)> {
+    /// Glyphs that were pending and are now ready. Those without a picture were given up
+    /// because too many were waiting; look them up again if they are still needed.
+    pub fn take_delivered(&mut self) -> Vec<(GlyphKey, Option<Glyph>)> {
         self.fallback.take_delivered()
     }
 }
@@ -220,7 +221,11 @@ mod tests {
 
     fn deliver(fonts: &mut Fonts, receiver: &mpsc::Receiver<()>) -> Vec<(GlyphKey, Glyph)> {
         receiver.recv_timeout(Duration::from_secs(60)).unwrap();
-        fonts.take_delivered()
+        fonts
+            .take_delivered()
+            .into_iter()
+            .map(|(key, glyph)| (key, glyph.expect("not given up")))
+            .collect()
     }
 
     #[test]
@@ -284,13 +289,11 @@ mod tests {
         fonts.glyph(key('中'));
         fonts.set_size(40.0);
         fonts.glyph(key('字'));
-        receiver.recv_timeout(Duration::from_secs(60)).unwrap();
-        receiver.recv_timeout(Duration::from_secs(60)).unwrap();
-        let keys: Vec<_> = fonts
-            .take_delivered()
-            .iter()
-            .map(|(key, _)| key.c)
-            .collect();
+        let mut keys = Vec::new();
+        while !keys.contains(&'字') {
+            receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+            keys.extend(fonts.take_delivered().iter().map(|(key, _)| key.c));
+        }
         assert_eq!(keys, ['字']);
     }
 

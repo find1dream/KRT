@@ -233,3 +233,15 @@ fn expensive_output_respects_the_budget() {
         );
     }
 }
+
+#[test]
+fn a_missing_directory_is_an_error() {
+    let command = Command {
+        argv: vec!["true".into()],
+        directory: Some("/no/such/directory".into()),
+    };
+    let Err(error) = Pty::spawn(&command, Size::new(80, 24), || {}) else {
+        panic!("started somewhere else");
+    };
+    assert!(error.to_string().contains("/no/such/directory"), "{error}");
+}

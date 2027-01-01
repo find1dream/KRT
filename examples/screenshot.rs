@@ -40,7 +40,12 @@ fn main() -> anyhow::Result<()> {
 
     let gpu = Gpu::headless()?;
     let target = Offscreen::new(&gpu, surface);
-    let mut renderer = Renderer::new(gpu.clone(), Offscreen::FORMAT, surface, config.effects);
+    let mut renderer = Renderer::new(
+        gpu.clone(),
+        Offscreen::FORMAT,
+        surface,
+        config.active_effects(),
+    );
     let overlay = Overlay {
         focused: true,
         preedit: "",

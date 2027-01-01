@@ -7,6 +7,8 @@ shell = []
 scrollback = 10000
 # Power-on banner; any key skips it.
 banner = true
+# Saves power: no persistence, glow, noise or flicker, and at most 30 pictures per second.
+power_saving = false
 
 [window]
 columns = 100

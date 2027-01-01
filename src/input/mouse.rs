@@ -41,6 +41,11 @@ impl Buttons {
         index.is_some_and(|index| self.held.remove(index).1)
     }
 
+    /// Whether the left button is held to select text.
+    pub fn selecting(&self) -> bool {
+        self.held.contains(&(Button::Left, false))
+    }
+
     /// The button the program sees as held while the mouse moves.
     pub fn reported(&self) -> Option<Button> {
         let mut reported = self.held.iter().filter(|(_, reported)| *reported);
@@ -196,6 +201,20 @@ mod tests {
         };
         let report = encode(Action::Press(Button::Left), AT, mods, &modes).unwrap();
         assert_eq!(report, b"\x1b[<24;10;5M");
+    }
+
+    #[test]
+    fn selecting_ends_with_the_next_press() {
+        let mut buttons = Buttons::default();
+        buttons.press(Button::Left, false);
+        buttons.press(Button::Right, true);
+        assert!(buttons.selecting());
+        // The release never arrived, and now the program uses the mouse.
+        buttons.press(Button::Left, true);
+        assert!(!buttons.selecting());
+        buttons.press(Button::Left, false);
+        buttons.release(Button::Left);
+        assert!(!buttons.selecting());
     }
 
     #[test]

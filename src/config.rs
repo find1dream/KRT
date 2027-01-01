@@ -99,6 +99,8 @@ pub struct Config {
     pub scrollback: Scrollback,
     /// Show the power-on banner.
     pub banner: bool,
+    /// Draw less, to save power.
+    pub power_saving: bool,
     pub window: WindowConfig,
     pub font: FontConfig,
     pub screen: ScreenConfig,
@@ -111,6 +113,7 @@ impl Default for Config {
             shell: Vec::new(),
             scrollback: Scrollback(10_000),
             banner: true,
+            power_saving: false,
             window: WindowConfig::default(),
             font: FontConfig::default(),
             screen: ScreenConfig::default(),
@@ -281,6 +284,21 @@ impl Config {
         }
     }
 
+    /// The effects to draw, which are fewer while saving power.
+    pub fn active_effects(&self) -> Effects {
+        if !self.power_saving {
+            return self.effects;
+        }
+        // What is left needs one cheap pass, and nothing after the picture changed.
+        Effects {
+            persistence: Level::OFF,
+            glow: Level::OFF,
+            noise: Level::OFF,
+            flicker: Level::OFF,
+            ..self.effects
+        }
+    }
+
     fn read(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
@@ -349,6 +367,26 @@ mod tests {
         let size = FontSize::try_from(20.0).unwrap();
         assert_eq!(size.adjusted(2.0).get(), 22.0);
         assert_eq!(size.adjusted(-2.0).get(), 18.0);
+    }
+
+    #[test]
+    fn saving_power_turns_expensive_effects_off() {
+        let text = "[effects]\ncurvature = 0.7\nglow = 1\nnoise = 1\nflicker = 1\n";
+        let config = parse(text).unwrap();
+        assert_eq!(config.active_effects(), config.effects);
+        let config = parse(&format!("power_saving = true\n{text}")).unwrap();
+        let active = config.active_effects();
+        for effect in [
+            active.persistence,
+            active.glow,
+            active.noise,
+            active.flicker,
+        ] {
+            assert!(!effect.is_on());
+        }
+        assert_eq!(active.curvature, config.effects.curvature);
+        assert_eq!(active.scanlines, config.effects.scanlines);
+        assert_eq!(active.vignette, config.effects.vignette);
     }
 
     #[test]

@@ -92,6 +92,11 @@ scanlines = 0.2
 | `noise` | 0 | Moving grain; redraws the screen all the time |
 | `flicker` | 0 | Unsteady brightness; redraws the screen all the time |
 
+To save power, for example on a laptop, set `power_saving = true` at the top of the file. It
+turns off persistence, glow, noise and flicker and draws at most 30 pictures per second while
+there is output. Without it, the fading text is drawn 30 times per second for about a third of
+a second after each change; then nothing is drawn until something changes again.
+
 The same file sets the shell, font, window size, scrollback and banner.
 
 ### Colours

@@ -1,6 +1,6 @@
 //! Looks characters up in the system fonts on a background thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -13,6 +13,9 @@ use tracing::{debug, info, warn};
 
 use super::raster::{self, Request};
 use super::{FontError, Glyph, GlyphKey, glyph_id};
+
+/// Glyphs waiting to be drawn; if there are more, the oldest are given up.
+const MAX_WAITING: usize = 4096;
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -30,8 +33,10 @@ enum State {
         database: Option<Database>,
     },
     Running {
-        requests: Sender<(u64, Request)>,
-        results: Receiver<(u64, GlyphKey, Glyph)>,
+        /// Without a request: everything of older generations is stale.
+        requests: Sender<(u64, Option<Request>)>,
+        /// Without a glyph: given up, ask again if it is still needed.
+        results: Receiver<(u64, GlyphKey, Option<Glyph>)>,
     },
     Failed,
 }
@@ -46,7 +51,7 @@ impl Fallback {
     }
 
     /// Asks for a glyph. Returns false if that is impossible. The caller must not ask for
-    /// the same glyph again while it is pending, which also bounds the queue.
+    /// the same glyph again while it is pending.
     pub fn request(&mut self, request: Request) -> bool {
         if let State::Idle { families, database } = &mut self.state {
             let families = std::mem::take(families);
@@ -54,16 +59,23 @@ impl Fallback {
             self.state = start(families, database, Arc::clone(&self.notify));
         }
         match &self.state {
-            State::Running { requests, .. } => requests.send((self.generation, request)).is_ok(),
+            State::Running { requests, .. } => {
+                requests.send((self.generation, Some(request))).is_ok()
+            }
             State::Idle { .. } | State::Failed => false,
         }
     }
 
     pub fn forget_pending(&mut self) {
         self.generation += 1;
+        if let State::Running { requests, .. } = &self.state {
+            // Fails only if the thread is gone, which the next request reports.
+            let _ = requests.send((self.generation, None));
+        }
     }
 
-    pub fn take_delivered(&mut self) -> Vec<(GlyphKey, Glyph)> {
+    /// Finished glyphs, and keys without one that were given up.
+    pub fn take_delivered(&mut self) -> Vec<(GlyphKey, Option<Glyph>)> {
         match &self.state {
             State::Running { results, .. } => results
                 .try_iter()
@@ -76,21 +88,11 @@ impl Fallback {
 }
 
 fn start(families: Vec<String>, database: Option<Database>, notify: Notify) -> State {
-    let (requests, request_receiver) = mpsc::channel::<(u64, Request)>();
+    let (requests, request_receiver) = mpsc::channel();
     let (result_sender, results) = mpsc::channel();
     let thread = thread::Builder::new().name("fonts".into()).spawn(move || {
         let mut finder = Finder::new(database.unwrap_or_else(scan), &families);
-        // Ends when the front is dropped.
-        for (generation, request) in request_receiver {
-            let glyph = finder.draw(&request);
-            if result_sender
-                .send((generation, request.key, glyph))
-                .is_err()
-            {
-                return;
-            }
-            notify();
-        }
+        serve(&request_receiver, &result_sender, &mut finder, &notify);
     });
     match thread {
         Ok(_) => State::Running { requests, results },
@@ -98,6 +100,49 @@ fn start(families: Vec<String>, database: Option<Database>, notify: Notify) -> S
             warn!(%error, "cannot start the font thread");
             State::Failed
         }
+    }
+}
+
+/// Draws the newest request first: that one is most likely still on the screen. Ends when the
+/// front is dropped.
+fn serve(
+    requests: &Receiver<(u64, Option<Request>)>,
+    results: &Sender<(u64, GlyphKey, Option<Glyph>)>,
+    finder: &mut Finder,
+    notify: &Notify,
+) {
+    let mut waiting: VecDeque<Request> = VecDeque::new();
+    let mut current = 0;
+    loop {
+        let first = if waiting.is_empty() {
+            match requests.recv() {
+                Ok(first) => Some(first),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        for (generation, request) in first.into_iter().chain(requests.try_iter()) {
+            if generation != current {
+                current = generation;
+                waiting.clear();
+            }
+            waiting.extend(request);
+            if waiting.len() > MAX_WAITING
+                && let Some(old) = waiting.pop_front()
+                && results.send((current, old.key, None)).is_err()
+            {
+                return;
+            }
+        }
+        let Some(request) = waiting.pop_back() else {
+            continue;
+        };
+        let glyph = finder.draw(&request);
+        if results.send((current, request.key, Some(glyph))).is_err() {
+            return;
+        }
+        notify();
     }
 }
 
@@ -265,6 +310,64 @@ mod tests {
         assert_eq!(cjk_families("zh_TW.UTF-8")[1], "Noto Sans CJK TC");
         assert_eq!(cjk_families("zh_CN.UTF-8")[1], "Noto Sans CJK SC");
         assert_eq!(cjk_families("en_US.UTF-8")[1], "Noto Sans CJK SC");
+    }
+
+    fn request(c: char) -> Request {
+        Request {
+            key: GlyphKey {
+                c,
+                bold: false,
+                italic: false,
+                wide: false,
+            },
+            pixels: 20.0,
+            metrics: crate::font::Metrics {
+                cell: (11, 20),
+                baseline: 16,
+                stroke: 1,
+            },
+        }
+    }
+
+    /// A file full of characters that no font has must not delay what comes after it.
+    #[test]
+    fn the_latest_glyphs_come_first() {
+        let (sender, ready) = mpsc::channel();
+        let notify = move || {
+            let _ = sender.send(());
+        };
+        let mut fallback = Fallback::new(Vec::new(), None, Arc::new(notify));
+        let flood = (0xf0000..).filter_map(char::from_u32).take(3 * MAX_WAITING);
+        for c in flood.chain(['中']) {
+            assert!(fallback.request(request(c)));
+        }
+        let wait = std::time::Duration::from_secs(60);
+        let start = Instant::now();
+        let mut given_up = 0;
+        let mut arrived = false;
+        while !arrived {
+            ready.recv_timeout(wait).unwrap();
+            for (key, glyph) in fallback.take_delivered() {
+                given_up += usize::from(glyph.is_none());
+                arrived |= key.c == '中' && glyph.is_some();
+            }
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Reported, so that they can be asked for again.
+        assert!(given_up >= MAX_WAITING, "{given_up}");
+
+        // What was asked for before a change of size is not drawn at all.
+        fallback.forget_pending();
+        let start = Instant::now();
+        assert!(fallback.request(request('文')));
+        while !fallback
+            .take_delivered()
+            .iter()
+            .any(|(key, _)| key.c == '文')
+        {
+            ready.recv_timeout(wait).unwrap();
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Effects, Level};
 
-/// Time between frames of animated effects.
-const ANIMATION_INTERVAL: Duration = Duration::from_millis(33);
+/// Time between frames of animated effects and of a fading afterglow. More would cost power
+/// without looking better.
+const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 
 /// When the next frame is needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub struct FrameClock {
     /// How long the afterglow stays visible; zero without persistence.
     glow_time: Duration,
     animated: bool,
+    limited: bool,
     changed: bool,
     /// When the current afterglow is gone.
     fading_until: Option<Instant>,
@@ -43,10 +45,16 @@ impl FrameClock {
             // After six times the fade time less than one brightness step is left.
             glow_time: 6 * fade_time(effects.persistence),
             animated: effects.noise.is_on() || effects.flicker.is_on(),
+            limited: false,
             changed: true,
             fading_until: None,
             last_frame: None,
         }
+    }
+
+    /// Limits the frames after changes as well.
+    pub fn limited(self, limited: bool) -> Self {
+        Self { limited, ..self }
     }
 
     /// The picture is different from the last frame.
@@ -75,15 +83,15 @@ impl FrameClock {
     }
 
     pub fn wake(&self) -> Wake {
-        match self.last_frame {
-            Some(last) if !self.changed && self.fading_until.is_none() => {
-                if self.animated {
-                    Wake::At(last + ANIMATION_INTERVAL)
-                } else {
-                    Wake::Idle
-                }
-            }
-            _ => Wake::Now,
+        let Some(last) = self.last_frame else {
+            return Wake::Now;
+        };
+        if self.changed && !self.limited {
+            Wake::Now
+        } else if self.changed || self.fading_until.is_some() || self.animated {
+            Wake::At(last + FRAME_INTERVAL)
+        } else {
+            Wake::Idle
         }
     }
 }
@@ -128,26 +136,34 @@ mod tests {
         assert_eq!(clock.wake(), Wake::Idle);
     }
 
+    /// Draws until nothing more is due and returns what happened to the afterglow.
+    fn rest(clock: &mut FrameClock, now: &mut Instant) -> Vec<Afterglow> {
+        let mut frames = Vec::new();
+        loop {
+            match clock.wake() {
+                Wake::Idle => return frames,
+                Wake::At(at) => *now = (*now).max(at),
+                Wake::Now => *now += FRAME,
+            }
+            frames.push(clock.begin(*now));
+            assert!(frames.len() < 200, "the afterglow never ends");
+        }
+    }
+
     #[test]
     fn afterglow_fades_then_clears_then_rests() {
         let mut clock = clock(1.0, 0.0);
         let mut now = Instant::now();
         clock.begin(now);
-        let mut frames = 0;
-        while clock.wake() == Wake::Now {
-            now += FRAME;
-            let afterglow = clock.begin(now);
-            frames += 1;
-            assert!(frames < 200, "the afterglow never ends");
-            let last = clock.wake() == Wake::Idle;
-            let expected = if last {
-                Afterglow::Clear
-            } else {
-                Afterglow::Fade(FRAME)
-            };
-            assert_eq!(afterglow, expected);
-        }
-        assert!(frames > 10);
+        let mut frames = rest(&mut clock, &mut now);
+        assert_eq!(frames.pop(), Some(Afterglow::Clear));
+        assert!(frames.len() > 10);
+        // The eye does not need more than about 30 steps per second.
+        assert!(
+            frames
+                .iter()
+                .all(|frame| *frame == Afterglow::Fade(FRAME_INTERVAL))
+        );
     }
 
     #[test]
@@ -155,15 +171,33 @@ mod tests {
         let mut clock = clock(1.0, 0.0);
         let mut now = Instant::now();
         clock.begin(now);
-        while clock.wake() == Wake::Now {
-            now += FRAME;
-            clock.begin(now);
-        }
+        rest(&mut clock, &mut now);
         // Much later: the old picture was lit all that time, so it has not faded yet.
         clock.changed();
         now += Duration::from_secs(60);
         assert_eq!(clock.begin(now), Afterglow::Fade(Duration::ZERO));
+        assert_eq!(clock.wake(), Wake::At(now + FRAME_INTERVAL));
+    }
+
+    #[test]
+    fn changes_do_not_wait_for_the_fade() {
+        let mut clock = clock(1.0, 0.0);
+        let now = Instant::now();
+        clock.begin(now);
+        clock.changed();
         assert_eq!(clock.wake(), Wake::Now);
+    }
+
+    #[test]
+    fn limited_frames_keep_their_distance() {
+        let mut clock = clock(0.0, 0.0).limited(true);
+        assert_eq!(clock.wake(), Wake::Now, "the first frame does not wait");
+        let now = Instant::now();
+        clock.begin(now);
+        assert_eq!(clock.wake(), Wake::Idle);
+        clock.changed();
+        // In the past after a pause, so a key press still shows at once.
+        assert_eq!(clock.wake(), Wake::At(now + FRAME_INTERVAL));
     }
 
     #[test]
@@ -171,7 +205,7 @@ mod tests {
         let mut clock = clock(0.0, 0.5);
         let now = Instant::now();
         clock.begin(now);
-        assert_eq!(clock.wake(), Wake::At(now + ANIMATION_INTERVAL));
+        assert_eq!(clock.wake(), Wake::At(now + FRAME_INTERVAL));
         clock.changed();
         assert_eq!(clock.wake(), Wake::Now);
     }

@@ -218,7 +218,10 @@ fn title_and_clipboard_events() {
         term.take_events(),
         [
             Event::Title("新".into()),
-            Event::SetClipboard("aGk=".into())
+            Event::SetClipboard {
+                primary: false,
+                data: "aGk=".into(),
+            }
         ]
     );
     assert!(fed(80, 24, "\x1b]52;c;?\x07").take_events().is_empty());
@@ -862,4 +865,98 @@ fn unread_replies_are_limited_but_not_too_early() {
     assert_eq!(term.take_replies().len(), 40_000);
     term.feed(&b"\x1b[5n".repeat(100_000));
     assert_eq!(term.take_replies().len(), 64 * 1024);
+}
+
+#[test]
+fn clipboard_targets() {
+    for (target, primary) in [
+        ("c", false),
+        ("p", true),
+        ("", false),
+        ("pc", false),
+        ("s", false),
+    ] {
+        let mut term = fed(10, 1, &format!("\x1b]52;{target};aGk=\x07"));
+        let data = "aGk=".to_owned();
+        assert_eq!(
+            term.take_events(),
+            [Event::SetClipboard { primary, data }],
+            "{target:?}"
+        );
+    }
+}
+
+/// Programs that count columns give it one, like xterm.
+#[test]
+fn soft_hyphens_take_a_column() {
+    let term = fed(10, 1, "a\u{ad}b");
+    assert_eq!(term.cursor().col, 3);
+    assert_eq!(term.row(0).cells[1].c, '\u{ad}');
+}
+
+#[test]
+fn narrowing_for_a_moment_loses_no_history() {
+    let mut term = Terminal::new(Size::new(20, 5), 100, COLORS);
+    for n in 0..105 {
+        term.feed(format!("\r\n{n:020}").as_bytes());
+    }
+    let before = all_text(&term);
+    term.resize(Size::new(10, 5));
+    term.resize(Size::new(20, 5));
+    let mut after = all_text(&term);
+    // The top row stayed in place, which leaves room at the bottom.
+    after.truncate(after.iter().rposition(|row| !row.is_empty()).unwrap() + 1);
+    assert_eq!(after, before);
+
+    // Output while narrow does not remove everything above the limit at once.
+    term.resize(Size::new(10, 5));
+    let rows = term.state.screen().grid.history_len();
+    assert!(rows > 150);
+    term.feed(b"\r\nx");
+    assert!(term.state.screen().grid.history_len() >= rows);
+    // But there is a limit.
+    term.resize(Size::new(2, 5));
+    assert!(term.state.screen().grid.history_len() <= 400);
+}
+
+#[test]
+fn entering_the_alternate_screen_again_clears_it() {
+    let term = fed(10, 2, "\x1b[?1049h\x1b[Hfoo\x1b[?1049h");
+    assert_eq!(term.screen_text(), "");
+    // Only this mode does, like in xterm.
+    let term = fed(10, 2, "\x1b[?1047h\x1b[Hfoo\x1b[?1047h");
+    assert_eq!(term.screen_text(), "foo");
+}
+
+#[test]
+fn both_clipboards_in_one_go() {
+    let mut term = fed(
+        10,
+        1,
+        "\x1b]52;c;YQ==\x07\x1b]52;p;Yg==\x07\x1b]52;c;Yw==\x07",
+    );
+    let copy = |primary, data: &str| Event::SetClipboard {
+        primary,
+        data: data.into(),
+    };
+    assert_eq!(
+        term.take_events(),
+        [copy(true, "Yg=="), copy(false, "Yw==")]
+    );
+}
+
+/// Short lines may take more rows than the limit for a while, but never more memory.
+#[test]
+fn rewrapping_does_not_raise_the_limit_for_good() {
+    let mut term = Terminal::new(Size::new(80, 5), 100, COLORS);
+    for _ in 0..200 {
+        term.feed(format!("\r\n{}", "x".repeat(80)).as_bytes());
+    }
+    term.resize(Size::new(20, 5));
+    term.feed("\r\ny".repeat(1000).as_bytes());
+    term.resize(Size::new(80, 5));
+    for _ in 0..1000 {
+        term.feed(format!("\r\n{}", "x".repeat(80)).as_bytes());
+    }
+    assert!((100..=105).contains(&term.state.screen().grid.history_len()));
 }

@@ -61,7 +61,11 @@ impl Size {
 pub enum Event {
     Title(String),
     /// The program asked to put this text on the clipboard. Still base64-encoded.
-    SetClipboard(String),
+    SetClipboard {
+        /// For the primary selection instead of the clipboard.
+        primary: bool,
+        data: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -483,7 +487,9 @@ impl State {
         } else {
             c
         };
-        match c.width() {
+        // Programs count a column for the soft hyphen, and fonts draw it.
+        let width = if c == '\u{ad}' { Some(1) } else { c.width() };
+        match width {
             None => {}
             Some(0) => self.add_mark(c),
             Some(width) => self.put(c, width > 1),
@@ -1033,7 +1039,12 @@ impl State {
         }
         match (private, mode) {
             (true, 47 | 1047) => self.switch_screen(on, false),
-            (true, 1049) => self.switch_screen(on, true),
+            (true, 1049) => {
+                self.switch_screen(on, true);
+                if on {
+                    self.erase_rows(0..self.size.rows());
+                }
+            }
             (true, 1048) if on => self.save_cursor(),
             (true, 1048) => self.restore_cursor(),
             (true, 1000 | 1002 | 1003) => {
@@ -1151,10 +1162,13 @@ impl State {
             "12" if rest == "?" => self.reply_color("12", self.colors.foreground),
             // Reading the clipboard ("?") is deliberately unsupported.
             "52" => {
-                if let Some((_, data)) = rest.split_once(';')
+                if let Some((target, data)) = rest.split_once(';')
                     && data != "?"
                 {
-                    self.event(Event::SetClipboard(data.to_owned()));
+                    self.event(Event::SetClipboard {
+                        primary: target == "p",
+                        data: data.to_owned(),
+                    });
                 }
             }
             _ => {}
@@ -1175,8 +1189,12 @@ impl State {
 
     /// Queues an event, replacing an older one of the same kind.
     fn event(&mut self, event: Event) {
-        self.events
-            .retain(|old| std::mem::discriminant(old) != std::mem::discriminant(&event));
+        let kind = |event: &Event| match event {
+            Event::Title(_) => 0,
+            Event::SetClipboard { primary: false, .. } => 1,
+            Event::SetClipboard { primary: true, .. } => 2,
+        };
+        self.events.retain(|old| kind(old) != kind(&event));
         self.events.push(event);
     }
 }
