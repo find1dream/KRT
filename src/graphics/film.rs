@@ -541,6 +541,21 @@ mod tests {
         assert!(steps.count() <= 2);
     }
 
+    /// Programs repeat it with each frame that they send.
+    #[test]
+    fn starting_again_does_not_delay_the_next_frame() {
+        let mut film = film(&[10, 10]);
+        let start = Instant::now();
+        run(&mut film, 3, 0);
+        film.advance(start);
+        run(&mut film, 3, 0);
+        assert_eq!(film.advance(start + ms(5)), Some(start + ms(10)));
+        // After a stop the frame gets all of its time.
+        run(&mut film, 1, 0);
+        run(&mut film, 3, 0);
+        assert_eq!(film.advance(start + ms(8)), Some(start + ms(18)));
+    }
+
     #[test]
     fn large_frames_take_their_time() {
         let mut film = Film::new(Pixels::new(4096, 1024, vec![0; 16 << 20]));
@@ -582,6 +597,7 @@ mod tests {
         };
         film.control(&show(3));
         assert_eq!(film.shown, 2);
+        assert!(film.shows(3) && !film.shows(1) && !film.shows(4));
         film.control(&show(4));
         assert_eq!(film.shown, 2, "there is no such frame");
         film.control(&show(1));
@@ -636,6 +652,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_can_be_smaller_than_the_image_but_not_larger() {
+        let mut film = Film::new(pixels(2, &[RED; 4]));
+        assert_eq!(film.draw(pixels(1, &[BLUE]), &PLAIN), Ok(2));
+        assert!(film.draw(pixels(1, &[BLUE; 3]), &PLAIN).is_err());
+        assert!(film.draw(pixels(3, &[BLUE; 3]), &PLAIN).is_err());
+    }
+
+    #[test]
+    fn a_clear_frame_shows_what_it_starts_from() {
+        let mut film = Film::new(pixels(1, &[RED]));
+        let drawing = Drawing { base: 1, ..PLAIN };
+        film.draw(pixels(1, &[CLEAR]), &drawing).unwrap();
+        assert_eq!(film.more[0].pixels, pixels(1, &[RED]));
+        let replace = Drawing {
+            blend: Blend::Replace,
+            ..drawing
+        };
+        film.draw(pixels(1, &[CLEAR]), &replace).unwrap();
+        assert_eq!(film.more[1].pixels, pixels(1, &[CLEAR]));
+    }
+
+    #[test]
     fn a_frame_can_be_changed() {
         let mut film = Film::new(pixels(2, &[RED, RED]));
         let key = film.shown().key;
@@ -685,6 +723,21 @@ mod tests {
         assert_eq!(film.compose(&same(0, u32::MAX)), Err(OUTSIDE));
         assert_eq!(film.compose(&Patch { from: 3, ..patch }), Err(NO_FRAME));
         assert_eq!(film.compose(&Patch { to: 0, ..patch }), Err(NO_FRAME));
+    }
+
+    #[test]
+    fn rectangles_can_touch() {
+        let mut film = Film::new(pixels(1, &[RED, BLUE]));
+        let patch = Patch {
+            from: 1,
+            to: 1,
+            source: (0, 0),
+            target: (0, 1),
+            size: (1, 1),
+            blend: Blend::Replace,
+        };
+        assert_eq!(film.compose(&patch), Ok(()));
+        assert_eq!(film.root.pixels, pixels(1, &[RED, RED]));
     }
 
     #[test]
