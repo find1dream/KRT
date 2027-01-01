@@ -109,3 +109,7 @@
 34. **The history may have up to four times its limit in rows after rewrapping**, because those
     rows are shorter. Otherwise making a window narrow for a moment deletes old lines. It
     never has more cells than the limit allows for full rows, so memory stays bounded.
+35. **The README has Chinese and Japanese translations**, requested by the user as an exception
+    to the English-only rule. The English one is the original.
+36. **The top level holds only what tools look for there.** `CLAUDE.md` is in `.claude/`, the
+    plan and decisions are in `docs/`, the example configuration is in `assets/`.

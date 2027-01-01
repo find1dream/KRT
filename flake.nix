@@ -14,7 +14,7 @@
     in
     {
       packages = forEachSystem (pkgs: rec {
-        krt = pkgs.callPackage ./package.nix { };
+        krt = pkgs.callPackage ./nix/package.nix { };
         default = krt;
       });
 
@@ -39,6 +39,6 @@
             '';
       });
 
-      overlays.default = final: _: { krt = final.callPackage ./package.nix { }; };
+      overlays.default = final: _: { krt = final.callPackage ./nix/package.nix { }; };
     };
 }

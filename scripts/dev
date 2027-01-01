@@ -7,7 +7,7 @@ image=localhost/krt-dev
 # Every checkout is mounted at the same path, so each needs its own build directory.
 target=krt-target-$(printf %s "$root" | cksum | cut -d" " -f1)
 if ! podman image exists "$image"; then
-    podman build -t "$image" -f "$root/Containerfile" "$root"
+    podman build -t "$image" -f "$root/scripts/Containerfile" "$root"
 fi
 # Leaves the rest of the machine usable. Set KRT_DEV_CPUS to use more cores.
 exec podman run --rm --init \

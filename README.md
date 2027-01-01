@@ -1,5 +1,7 @@
 # KRT — Kinescope Retro Terminal
 
+English | [简体中文](docs/README.zh-CN.md) | [日本語](docs/README.ja.md)
+
 *Old glass, fast shell.*
 
 A retro CRT terminal with warm phosphor, written in Rust. It looks like an old monitor and
@@ -71,7 +73,7 @@ A banner greets you for a second when KRT starts a shell; any key skips it.
 
 ## Configure
 
-Copy [`config.example.toml`](config.example.toml) to `~/.config/krt/config.toml`. Every
+Copy [`config.example.toml`](assets/config.example.toml) to `~/.config/krt/config.toml`. Every
 effect has a strength from 0 to 1 and can be turned off:
 
 ```toml
@@ -120,7 +122,7 @@ With `mode = "color"` programs keep their colours and the phosphor is used for p
 
 KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, inline images,
 colour emoji (they take the text colour) or blinking text. Windows and macOS are not
-supported. [`DECISIONS.md`](DECISIONS.md) lists the smaller trade-offs.
+supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.
 
@@ -135,7 +137,7 @@ scripts/dev scripts/gui-smoke-x11   # and under X11
 scripts/dev scripts/images          # draw the pictures above again
 ```
 
-See [`PLAN.md`](PLAN.md) and [`DECISIONS.md`](DECISIONS.md).
+See [`PLAN.md`](docs/PLAN.md) and [`DECISIONS.md`](docs/DECISIONS.md).
 
 ## Licence
 

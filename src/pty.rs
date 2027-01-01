@@ -6,7 +6,7 @@
 //! Dropping a [`Pty`] sends SIGHUP to the program. The terminal itself is only closed when
 //! the process exits: portable-pty's writer types a newline when it is dropped, which would
 //! submit a half-typed command, so it is never dropped. KRT runs one program per process,
-//! for which this is exactly right; see `DECISIONS.md`.
+//! for which this is exactly right; see `docs/DECISIONS.md`.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};

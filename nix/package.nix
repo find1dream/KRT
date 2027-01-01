@@ -22,34 +22,33 @@ let
     vulkan-loader
     wayland
   ];
-  manifest = (lib.importTOML ./Cargo.toml).package;
+  manifest = (lib.importTOML ../Cargo.toml).package;
 in
 rustPlatform.buildRustPackage {
   pname = manifest.name;
   inherit (manifest) version;
 
   src = lib.fileset.toSource {
-    root = ./.;
+    root = ../.;
     fileset = lib.fileset.unions [
-      ./Cargo.toml
-      ./Cargo.lock
-      ./config.example.toml
-      ./src
-      ./assets
+      ../Cargo.toml
+      ../Cargo.lock
+      ../src
+      ../assets
     ];
   };
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [ patchelf ];
 
   # The tests need a Vulkan driver, fonts and a pseudo terminal. They run in the
-  # development container instead, see CLAUDE.md.
+  # development container instead, see README.md.
   doCheck = false;
 
   postInstall = ''
     install -Dm644 assets/linux/krt.desktop -t $out/share/applications
     install -Dm644 assets/linux/krt.svg -t $out/share/icons/hicolor/scalable/apps
-    install -Dm644 config.example.toml -t $out/share/doc/krt
+    install -Dm644 assets/config.example.toml -t $out/share/doc/krt
     install -Dm644 assets/fonts/3270-LICENSE.txt -t $out/share/doc/krt
   '';
 

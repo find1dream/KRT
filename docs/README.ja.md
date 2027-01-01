@@ -1,0 +1,150 @@
+# KRT — Kinescope Retro Terminal
+
+[English](../README.md) | [简体中文](README.zh-CN.md) | 日本語
+
+*古いガラスに、速いシェル。*
+
+KRT は、温かみのある蛍光体の光を再現した、Rust 製のレトロな CRT ターミナルです。見た目は昔の
+モニターでも、使い心地は現代のターミナルです。vim、tmux、htop が動作し、24 ビットカラーと、
+中国語・日本語の表示と入力に対応しています。画面に変化がない間は再描画しません。
+
+![琥珀色で表示した KRT](../image/amber.png)
+
+## 特徴
+
+- **レトロな画面**：曲面ガラス、走査線、グロー、残光、周辺減光。お好みでノイズとちらつきも
+  加えられます。どの効果も個別に調整したり、オフにしたりできます。
+- **蛍光色は自由自在**：琥珀、緑、白、または好きな色を選べます。プログラムの色は明暗に変換する
+  ことも、そのまま残すこともできます。
+- **本格的なターミナル機能**：24 ビットカラー、マウス、ウィンドウ幅に合わせて折り返し直す
+  スクロールバック、テキスト選択、クリップボード（OSC 52 により SSH 越しでも利用可能）、
+  ブラケットペースト。
+- **中国語と日本語**：全角文字に対応し、ロケールに応じてシステムのフォントを選びます。fcitx や
+  IBus などの入力メソッドが使え、変換中の文字はカーソル位置に表示されます。
+- **軽量**：単体のプログラムで、追加のランタイムは不要です。変化がない間は再描画しません。
+- **安全への配慮**：このリポジトリに `unsafe` コードはありません。ログにターミナルの内容は残らず、
+  プログラムがクリップボードを読み取ることもできません。
+
+## インストール
+
+Wayland または X11 を使う Linux で動作し、Vulkan ドライバーが必要です。ビルド済みの配布物は
+まだありません。
+
+Nix（flakes を有効にしておく必要があります）：
+
+```sh
+nix run github:find1dream/KRT              # 試す
+nix profile install github:find1dream/KRT  # デスクトップエントリー付きでインストール
+```
+
+Cargo を使う場合は、Rust 1.99 以降のほか、C リンカー、Wayland または X11 のライブラリ、
+xkbcommon、Vulkan ローダーが必要です：
+
+```sh
+git clone https://github.com/find1dream/KRT
+cd KRT
+cargo build --release
+./target/release/krt
+```
+
+flake の入力として使う場合は、`packages.<system>.default` または `overlays.default` を指定します。
+
+内蔵フォントにない日本語や中国語などの文字は、Noto Sans CJK など、システムにインストールされた
+フォントで表示されます。
+
+## 使い方
+
+```
+krt                      シェルを起動
+krt -e htop              プログラムを実行
+krt -d ~/src             指定したディレクトリで起動
+krt -c other.toml        別の設定ファイルを使用
+```
+
+シェルの起動時に、約 1 秒間バナーが表示されます。何かキーを押すとスキップできます。
+
+| キー | 動作 |
+|---|---|
+| Ctrl+Shift+C、Ctrl+Shift+V | コピー、貼り付け |
+| Shift+Insert、中クリック | クリップボードを貼り付け、選択中のテキストを貼り付け |
+| Ctrl+プラス、Ctrl+マイナス、Ctrl+0 | 文字サイズの変更 |
+| Shift+PageUp/PageDown/Home/End | スクロール |
+| ダブルクリック、トリプルクリック | 単語を選択、行を選択 |
+| Shift+マウス | プログラムがマウスを使用中でもテキストを選択 |
+
+## 設定
+
+[`config.example.toml`](../assets/config.example.toml) を `~/.config/krt/config.toml` に
+コピーしてください。各効果の強さは 0 から 1 で、0 にするとオフになります：
+
+```toml
+[screen]
+mode = "mono"        # "color" にするとプログラムの色を残す
+phosphor = "green"   # ほかに "amber"、"white"、"#rrggbb"
+
+[effects]
+curvature = 0
+scanlines = 0.2
+```
+
+| 効果 | 既定値 | 説明 |
+|---|---|---|
+| `curvature` | 0.3 | ガラスの曲がり具合。マウスの位置も補正されます |
+| `scanlines` | 0.35 | 暗い横線。モニターの画素に揃うため、文字は鮮明なままです |
+| `glow` | 0.5 | 明るい文字のまわりの光 |
+| `persistence` | 0.3 | 古い文字がすぐに消えず、徐々に薄れます |
+| `vignette` | 0.3 | 画面の四隅が暗くなります |
+| `noise` | 0 | 動くノイズ。画面を常に再描画します |
+| `flicker` | 0 | 明るさのちらつき。画面を常に再描画します |
+
+ノート PC などで電力を節約するには、ファイルの先頭に `power_saving = true` と書きます。残光、
+グロー、ノイズ、ちらつきをオフにし、出力中の描画を毎秒 30 回までに抑えます。オフの場合は、変化の
+たびに薄れていく文字を毎秒 30 回、約 3 分の 1 秒間描画し、その後は次の変化まで何も描画しません。
+
+シェル、フォント、ウィンドウサイズ、スクロールバック、バナーも同じファイルで設定します。
+
+### 色
+
+蛍光色には任意の `#rrggbb` を指定できます。例：
+
+| | | |
+|---|---|---|
+| ![琥珀](../image/amber.png) `"amber"` | ![緑](../image/green.png) `"green"` | ![白](../image/white.png) `"white"` |
+| ![青](../image/blue.png) `"#4db8ff"` | ![赤](../image/red.png) `"#ff4433"` | ![紫](../image/violet.png) `"#c58cff"` |
+
+`mode = "color"` にするとプログラムの色はそのまま残り、蛍光色は通常の文字だけに使われます：
+
+| | | |
+|---|---|---|
+| ![カラーモード、琥珀の文字](../image/color-amber.png) `"amber"` | ![カラーモード、緑の文字](../image/color-green.png) `"green"` | ![カラーモード、白の文字](../image/color-white.png) `"white"` |
+
+## 制限事項
+
+KRT はまだ若いプロジェクトで、現在のバージョンは 0.1.0 です。タブと画面分割（tmux を使って
+ください）、合字、画像の埋め込み表示、カラー絵文字（文字色で表示されます）、点滅する文字には
+対応していません。Windows と macOS にも対応していません。細かな設計上の判断は
+[`DECISIONS.md`](DECISIONS.md)（英語）にまとめています。
+
+診断情報が必要なときは、環境変数 `KRT_LOG=krt=debug` を設定してください。ログにターミナルの内容が
+含まれることはありません。
+
+## 開発
+
+作業はすべて podman コンテナの中で行います：
+
+```sh
+scripts/dev scripts/check           # フォーマット、lint、テスト
+scripts/dev scripts/gui-smoke       # Wayland で実際のウィンドウをテスト
+scripts/dev scripts/gui-smoke-x11   # X11 で実際のウィンドウをテスト
+scripts/dev scripts/images          # 上の画像を再生成
+```
+
+[`PLAN.md`](PLAN.md) と [`DECISIONS.md`](DECISIONS.md)（いずれも英語）もご覧ください。
+
+## ライセンス
+
+GPL-3.0-or-later です。同梱の IBM 3270 フォントには独自の
+[ライセンス](../assets/fonts/3270-LICENSE.txt)があります。
+
+[cool-retro-term](https://github.com/Swordfish90/cool-retro-term) に着想を得ていますが、コードや
+素材は使用していません。

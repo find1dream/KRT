@@ -1,0 +1,143 @@
+# KRT — Kinescope Retro Terminal
+
+[English](../README.md) | 简体中文 | [日本語](README.ja.md)
+
+*老玻璃，快终端。*
+
+KRT 是一个用 Rust 编写的复古 CRT 终端，有着温暖的荧光。它看起来像一台老显示器，用起来却是
+一个现代终端：vim、tmux、htop 都能正常使用，支持 24 位真彩色，支持中文和日文的显示与输入，
+画面不变时也不会重绘。
+
+![KRT 的琥珀色画面](../image/amber.png)
+
+## 特性
+
+- **复古画面**：弧面玻璃、扫描线、辉光、余辉和暗角；喜欢的话还可以加上噪点和闪烁。每种效果
+  都能单独调节或关闭。
+- **荧光颜色任选**：琥珀色、绿色、白色，或任何自定义颜色。程序自己的颜色可以转换成明暗，也可以
+  原样保留。
+- **完整的终端功能**：24 位真彩色、鼠标、随窗口宽度重新换行的回滚历史、文本选择、剪贴板
+  （通过 OSC 52，在 SSH 里也能用）和括号粘贴模式。
+- **中文和日文**：支持宽字符，按系统语言选择字体；支持 fcitx、IBus 等输入法，正在输入的文字
+  直接显示在光标处。
+- **轻量**：只有一个程序，不依赖额外的运行环境；画面不变时不重绘。
+- **谨慎**：本仓库没有 `unsafe` 代码，日志不记录终端内容，程序无法读取你的剪贴板。
+
+## 安装
+
+KRT 运行在使用 Wayland 或 X11 的 Linux 上，需要 Vulkan 驱动。目前还没有现成的下载包。
+
+使用 Nix（需启用 flakes）：
+
+```sh
+nix run github:find1dream/KRT              # 试用
+nix profile install github:find1dream/KRT  # 安装，包含桌面菜单项
+```
+
+使用 Cargo：需要 Rust 1.99 或更新版本，并安装 C 链接器、Wayland 或 X11 的库、xkbcommon 和
+Vulkan loader：
+
+```sh
+git clone https://github.com/find1dream/KRT
+cd KRT
+cargo build --release
+./target/release/krt
+```
+
+作为 flake 输入时，使用 `packages.<system>.default` 或 `overlays.default`。
+
+内置字体不包含中文、日文等字符，它们由系统中安装的字体显示，例如 Noto Sans CJK。
+
+## 使用
+
+```
+krt                      启动你的 shell
+krt -e htop              运行一个程序
+krt -d ~/src             在指定目录中启动
+krt -c other.toml        使用另一个配置文件
+```
+
+KRT 启动 shell 时会显示约一秒的开机画面，按任意键可以跳过。
+
+| 按键 | 作用 |
+|---|---|
+| Ctrl+Shift+C、Ctrl+Shift+V | 复制、粘贴 |
+| Shift+Insert、鼠标中键 | 粘贴剪贴板内容、粘贴选中的文本 |
+| Ctrl+加号、Ctrl+减号、Ctrl+0 | 调整字号 |
+| Shift+PageUp/PageDown/Home/End | 滚动 |
+| 双击、三击 | 选中一个词、一行 |
+| Shift+鼠标 | 在程序占用鼠标时选择文本 |
+
+## 配置
+
+把 [`config.example.toml`](../assets/config.example.toml) 复制到
+`~/.config/krt/config.toml`。每种效果的强度从 0 到 1，设为 0 即关闭：
+
+```toml
+[screen]
+mode = "mono"        # 改成 "color" 可保留程序自己的颜色
+phosphor = "green"   # 也可以是 "amber"、"white" 或 "#rrggbb"
+
+[effects]
+curvature = 0
+scanlines = 0.2
+```
+
+| 效果 | 默认值 | 说明 |
+|---|---|---|
+| `curvature` | 0.3 | 玻璃的弧度，鼠标位置会随之校正 |
+| `scanlines` | 0.35 | 暗色横线，与显示器像素对齐，文字保持清晰 |
+| `glow` | 0.5 | 明亮文字周围的光晕 |
+| `persistence` | 0.3 | 旧文字逐渐淡出，而不是立刻消失 |
+| `vignette` | 0.3 | 四角变暗 |
+| `noise` | 0 | 流动的噪点，会让屏幕一直重绘 |
+| `flicker` | 0 | 亮度闪烁，会让屏幕一直重绘 |
+
+想省电（例如在笔记本上），可以在文件最上方设置 `power_saving = true`。它会关闭余辉、辉光、噪点
+和闪烁，有输出时每秒最多绘制 30 次。不开启时，每次画面变化后，淡出的文字会以每秒 30 次的频率
+绘制约三分之一秒，之后直到下次变化都不再绘制。
+
+shell、字体、窗口大小、回滚行数和开机画面也在这个文件里设置。
+
+### 颜色
+
+荧光色可以是任意 `#rrggbb`，例如：
+
+| | | |
+|---|---|---|
+| ![琥珀色](../image/amber.png) `"amber"` | ![绿色](../image/green.png) `"green"` | ![白色](../image/white.png) `"white"` |
+| ![蓝色](../image/blue.png) `"#4db8ff"` | ![红色](../image/red.png) `"#ff4433"` | ![紫色](../image/violet.png) `"#c58cff"` |
+
+设置 `mode = "color"` 后，程序保留自己的颜色，荧光色只用于普通文字：
+
+| | | |
+|---|---|---|
+| ![彩色模式，琥珀色文字](../image/color-amber.png) `"amber"` | ![彩色模式，绿色文字](../image/color-green.png) `"green"` | ![彩色模式，白色文字](../image/color-white.png) `"white"` |
+
+## 已知限制
+
+KRT 还很年轻，目前是 0.1.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、内嵌图片、彩色
+表情（会显示成文字的颜色）和闪烁文字，也不支持 Windows 和 macOS。较小的取舍见
+[`DECISIONS.md`](DECISIONS.md)（英文）。
+
+需要诊断信息时，设置环境变量 `KRT_LOG=krt=debug`。日志不会包含终端内容。
+
+## 开发
+
+所有工作都在 podman 容器中进行：
+
+```sh
+scripts/dev scripts/check           # 格式、lint、测试
+scripts/dev scripts/gui-smoke       # 在 Wayland 下测试真实窗口
+scripts/dev scripts/gui-smoke-x11   # 在 X11 下测试真实窗口
+scripts/dev scripts/images          # 重新生成上面的图片
+```
+
+另见 [`PLAN.md`](PLAN.md) 和 [`DECISIONS.md`](DECISIONS.md)（均为英文）。
+
+## 许可证
+
+GPL-3.0-or-later。内置的 IBM 3270 字体有自己的[许可证](../assets/fonts/3270-LICENSE.txt)。
+
+灵感来自 [cool-retro-term](https://github.com/Swordfish90/cool-retro-term)；没有使用它的代码和
+素材。

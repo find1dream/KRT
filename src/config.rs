@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn example_file_shows_the_defaults() {
-        let example = include_str!("../config.example.toml");
+        let example = include_str!("../assets/config.example.toml");
         assert_eq!(parse(example).unwrap(), Config::default());
     }
 
