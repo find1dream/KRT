@@ -8,7 +8,22 @@ A retro CRT terminal with warm phosphor, written in Rust. It looks like an old m
 works like a current terminal: vim, tmux and htop, 24-bit colour, Chinese and Japanese text
 and input methods, and no redrawing while nothing changes.
 
-![KRT showing text in amber](image/amber.png)
+![KRT showing amber text and program colours](image/color-amber.png)
+
+## Colours
+
+Any `#rrggbb` works as phosphor. Some examples:
+
+| | | |
+|---|---|---|
+| ![Amber](image/amber.png) `"amber"` | ![Green](image/green.png) `"green"` | ![White](image/white.png) `"white"` |
+| ![Blue](image/blue.png) `"#4db8ff"` | ![Red](image/red.png) `"#ff4433"` | ![Violet](image/violet.png) `"#c58cff"` |
+
+With `mode = "color"` programs keep their colours and the phosphor is used for plain text:
+
+| | | |
+|---|---|---|
+| ![Program colours with amber](image/color-amber.png) `"amber"` | ![Program colours with green](image/color-green.png) `"green"` | ![Program colours with white](image/color-white.png) `"white"` |
 
 ## Features
 
@@ -123,21 +138,6 @@ there is output. Without it, the fading text is drawn 30 times per second for ab
 a second after each change; then nothing is drawn until something changes again.
 
 The same file sets the shell, font, window size, scrollback and banner.
-
-### Colours
-
-Any `#rrggbb` works as phosphor. Some examples:
-
-| | | |
-|---|---|---|
-| ![Amber](image/amber.png) `"amber"` | ![Green](image/green.png) `"green"` | ![White](image/white.png) `"white"` |
-| ![Blue](image/blue.png) `"#4db8ff"` | ![Red](image/red.png) `"#ff4433"` | ![Violet](image/violet.png) `"#c58cff"` |
-
-With `mode = "color"` programs keep their colours and the phosphor is used for plain text:
-
-| | | |
-|---|---|---|
-| ![Program colours with amber](image/color-amber.png) `"amber"` | ![Program colours with green](image/color-green.png) `"green"` | ![Program colours with white](image/color-white.png) `"white"` |
 
 ## Limits
 

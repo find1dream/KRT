@@ -8,7 +8,22 @@ KRT は、温かみのある蛍光体の光を再現した、Rust 製のレト�
 モニターでも、使い心地は現代のターミナルです。vim、tmux、htop が動作し、24 ビットカラーと、
 中国語・日本語の表示と入力に対応しています。画面に変化がない間は再描画しません。
 
-![琥珀色で表示した KRT](../image/amber.png)
+![琥珀色の文字とプログラムの色を表示した KRT](../image/color-amber.png)
+
+## 色
+
+蛍光色には任意の `#rrggbb` を指定できます。例：
+
+| | | |
+|---|---|---|
+| ![琥珀](../image/amber.png) `"amber"` | ![緑](../image/green.png) `"green"` | ![白](../image/white.png) `"white"` |
+| ![青](../image/blue.png) `"#4db8ff"` | ![赤](../image/red.png) `"#ff4433"` | ![紫](../image/violet.png) `"#c58cff"` |
+
+`mode = "color"` にするとプログラムの色はそのまま残り、蛍光色は通常の文字だけに使われます：
+
+| | | |
+|---|---|---|
+| ![カラーモード、琥珀の文字](../image/color-amber.png) `"amber"` | ![カラーモード、緑の文字](../image/color-green.png) `"green"` | ![カラーモード、白の文字](../image/color-white.png) `"white"` |
 
 ## 特徴
 
@@ -122,21 +137,6 @@ scanlines = 0.2
 たびに薄れていく文字を毎秒 30 回、約 3 分の 1 秒間描画し、その後は次の変化まで何も描画しません。
 
 シェル、フォント、ウィンドウサイズ、スクロールバック、バナーも同じファイルで設定します。
-
-### 色
-
-蛍光色には任意の `#rrggbb` を指定できます。例：
-
-| | | |
-|---|---|---|
-| ![琥珀](../image/amber.png) `"amber"` | ![緑](../image/green.png) `"green"` | ![白](../image/white.png) `"white"` |
-| ![青](../image/blue.png) `"#4db8ff"` | ![赤](../image/red.png) `"#ff4433"` | ![紫](../image/violet.png) `"#c58cff"` |
-
-`mode = "color"` にするとプログラムの色はそのまま残り、蛍光色は通常の文字だけに使われます：
-
-| | | |
-|---|---|---|
-| ![カラーモード、琥珀の文字](../image/color-amber.png) `"amber"` | ![カラーモード、緑の文字](../image/color-green.png) `"green"` | ![カラーモード、白の文字](../image/color-white.png) `"white"` |
 
 ## 制限事項
 

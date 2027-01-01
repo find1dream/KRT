@@ -8,7 +8,22 @@ KRT 是一个用 Rust 编写的复古 CRT 终端，有着温暖的荧光。它�
 一个现代终端：vim、tmux、htop 都能正常使用，支持 24 位真彩色，支持中文和日文的显示与输入，
 画面不变时也不会重绘。
 
-![KRT 的琥珀色画面](../image/amber.png)
+![KRT 的琥珀色文字和程序颜色](../image/color-amber.png)
+
+## 颜色
+
+荧光色可以是任意 `#rrggbb`，例如：
+
+| | | |
+|---|---|---|
+| ![琥珀色](../image/amber.png) `"amber"` | ![绿色](../image/green.png) `"green"` | ![白色](../image/white.png) `"white"` |
+| ![蓝色](../image/blue.png) `"#4db8ff"` | ![红色](../image/red.png) `"#ff4433"` | ![紫色](../image/violet.png) `"#c58cff"` |
+
+设置 `mode = "color"` 后，程序保留自己的颜色，荧光色只用于普通文字：
+
+| | | |
+|---|---|---|
+| ![彩色模式，琥珀色文字](../image/color-amber.png) `"amber"` | ![彩色模式，绿色文字](../image/color-green.png) `"green"` | ![彩色模式，白色文字](../image/color-white.png) `"white"` |
 
 ## 特性
 
@@ -116,21 +131,6 @@ scanlines = 0.2
 绘制约三分之一秒，之后直到下次变化都不再绘制。
 
 shell、字体、窗口大小、回滚行数和开机画面也在这个文件里设置。
-
-### 颜色
-
-荧光色可以是任意 `#rrggbb`，例如：
-
-| | | |
-|---|---|---|
-| ![琥珀色](../image/amber.png) `"amber"` | ![绿色](../image/green.png) `"green"` | ![白色](../image/white.png) `"white"` |
-| ![蓝色](../image/blue.png) `"#4db8ff"` | ![红色](../image/red.png) `"#ff4433"` | ![紫色](../image/violet.png) `"#c58cff"` |
-
-设置 `mode = "color"` 后，程序保留自己的颜色，荧光色只用于普通文字：
-
-| | | |
-|---|---|---|
-| ![彩色模式，琥珀色文字](../image/color-amber.png) `"amber"` | ![彩色模式，绿色文字](../image/color-green.png) `"green"` | ![彩色模式，白色文字](../image/color-white.png) `"white"` |
 
 ## 已知限制
 
