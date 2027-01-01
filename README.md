@@ -8,15 +8,38 @@ and input methods, and no redrawing while nothing changes.
 
 ![KRT showing text in amber](image/amber.png)
 
+## Features
+
+- **The look**: curved glass, scanlines, glow, afterglow and darker corners; noise and
+  flicker if you want them. Each effect is adjustable and can be turned off.
+- **Any phosphor**: amber, green, white or a colour of your own, with program colours turned
+  into brightness or kept as they are.
+- **A full terminal**: 24-bit colour, mouse, scrollback that reflows when the window is
+  resized, selection, clipboard (also over SSH through OSC 52) and bracketed paste.
+- **Chinese and Japanese**: wide characters, system fonts chosen by locale, and input methods
+  such as fcitx and IBus with the text shown at the cursor while you type it.
+- **Light**: one program without a runtime, and no redrawing while nothing changes.
+- **Careful**: no `unsafe` code in this repository, no terminal contents in logs, and programs
+  cannot read your clipboard.
+
 ## Install
 
-KRT runs on Linux with Wayland or X11 and needs a Vulkan driver.
+KRT runs on Linux with Wayland or X11 and needs a Vulkan driver. There are no ready-made
+downloads yet; clone this repository and run one of these in it.
 
-With Nix:
+With Nix (flakes enabled):
 
 ```sh
-nix run .          # try it
-nix profile install .
+nix run .              # try it
+nix profile install .  # install it with its desktop entry
+```
+
+With Cargo and Rust 1.99 or newer, with a C linker, the Wayland or X11 libraries, xkbcommon
+and the Vulkan loader installed:
+
+```sh
+cargo build --release
+./target/release/krt
 ```
 
 As a flake input, use `packages.<system>.default` or `overlays.default`.
@@ -32,6 +55,8 @@ krt -e htop              run a program
 krt -d ~/src             start in a directory
 krt -c other.toml        use another configuration file
 ```
+
+A banner greets you for a second when KRT starts a shell; any key skips it.
 
 | Keys | Action |
 |---|---|
@@ -57,22 +82,38 @@ curvature = 0
 scanlines = 0.2
 ```
 
+| Effect | Default | |
+|---|---|---|
+| `curvature` | 0.3 | Bulge of the glass; the mouse follows it |
+| `scanlines` | 0.35 | Dark lines, aligned to the pixels of the monitor so text stays sharp |
+| `glow` | 0.5 | Light around bright text |
+| `persistence` | 0.3 | Old text fades instead of disappearing |
+| `vignette` | 0.3 | Darker corners |
+| `noise` | 0 | Moving grain; redraws the screen all the time |
+| `flicker` | 0 | Unsteady brightness; redraws the screen all the time |
+
+The same file sets the shell, font, window size, scrollback and banner.
+
 ### Colours
 
 Any `#rrggbb` works as phosphor. Some examples:
 
 | | | |
 |---|---|---|
-| ![](image/amber.png) `"amber"` | ![](image/green.png) `"green"` | ![](image/white.png) `"white"` |
-| ![](image/blue.png) `"#4db8ff"` | ![](image/red.png) `"#ff4433"` | ![](image/violet.png) `"#c58cff"` |
+| ![Amber](image/amber.png) `"amber"` | ![Green](image/green.png) `"green"` | ![White](image/white.png) `"white"` |
+| ![Blue](image/blue.png) `"#4db8ff"` | ![Red](image/red.png) `"#ff4433"` | ![Violet](image/violet.png) `"#c58cff"` |
 
 With `mode = "color"` programs keep their colours and the phosphor is used for plain text:
 
 | | | |
 |---|---|---|
-| ![](image/color-amber.png) `"amber"` | ![](image/color-green.png) `"green"` | ![](image/color-white.png) `"white"` |
+| ![Program colours with amber](image/color-amber.png) `"amber"` | ![Program colours with green](image/color-green.png) `"green"` | ![Program colours with white](image/color-white.png) `"white"` |
 
-Noise and flicker are off by default because they redraw the screen all the time.
+## Limits
+
+KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, inline images,
+colour emoji (they take the text colour) or blinking text. Windows and macOS are not
+supported. [`DECISIONS.md`](DECISIONS.md) lists the smaller trade-offs.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.
 
