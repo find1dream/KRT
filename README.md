@@ -24,6 +24,27 @@ and input methods, and no redrawing while nothing changes.
 - **Careful**: no `unsafe` code in this repository, no terminal contents in logs, and programs
   cannot read your clipboard.
 
+## Power use
+
+Nothing is drawn while nothing changes, so a resting window uses no processor or GPU time.
+With output, compared with Alacritty on the same desktop:
+
+| | KRT | KRT, `power_saving` | Alacritty |
+|---|---|---|---|
+| At rest: processor, GPU | 0, 0 % | 0, 0 % | 0, 0 % |
+| 5 lines per second: processor time per second | 16 ms | 3 ms | 3 ms |
+| 5 lines per second: GPU load | 2 % | about 0 | about 0 |
+| Fast output: processor time per second | 36 ms | 13 ms | 89 ms |
+| Fast output: GPU load | 19 % | 1 % | 23 % |
+| Graphics memory | 84 MB | 52 MB | 28 MB |
+| Main memory | about 65 MB | about 65 MB | about 40 MB |
+
+Fast output means up to 200 lines per second. KRT limits how often it draws, which is why it
+can need less than a terminal without effects. Measured with Alacritty 0.17.0 on a GeForce RTX
+5080 and a 3440x1440 monitor at 120 Hz under niri, one run of about 7 seconds each, while
+another program also used the GPU: read the numbers as orders of magnitude. Watts were not
+measured.
+
 ## Install
 
 KRT runs on Linux with Wayland or X11 and needs a Vulkan driver. There are no ready-made
