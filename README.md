@@ -25,19 +25,21 @@ and input methods, and no redrawing while nothing changes.
 ## Install
 
 KRT runs on Linux with Wayland or X11 and needs a Vulkan driver. There are no ready-made
-downloads yet; clone this repository and run one of these in it.
+downloads yet.
 
 With Nix (flakes enabled):
 
 ```sh
-nix run .              # try it
-nix profile install .  # install it with its desktop entry
+nix run github:find1dream/KRT              # try it
+nix profile install github:find1dream/KRT  # install it with its desktop entry
 ```
 
 With Cargo and Rust 1.99 or newer, with a C linker, the Wayland or X11 libraries, xkbcommon
 and the Vulkan loader installed:
 
 ```sh
+git clone https://github.com/find1dream/KRT
+cd KRT
 cargo build --release
 ./target/release/krt
 ```

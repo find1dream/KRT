@@ -60,6 +60,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     inherit (manifest) description;
+    homepage = manifest.repository;
     license = lib.licenses.gpl3Plus;
     mainProgram = "krt";
     platforms = lib.platforms.linux;

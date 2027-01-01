@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Kinescope Retro Terminal: a retro CRT terminal with warm phosphor"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/find1dream/KRT"
 publish = false
 
 [dependencies]
