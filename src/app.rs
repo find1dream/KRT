@@ -156,6 +156,7 @@ pub fn run(
         clipboard,
         mailbox,
         composer: Composer::default(),
+        ime_area: None,
         modifiers: Modifiers::default(),
         pointer: Pointer::default(),
         focused: false,
@@ -239,6 +240,8 @@ struct App {
     clipboard: Clipboard,
     mailbox: Mailbox,
     composer: Composer,
+    /// What the input method knows about the place of the cursor.
+    ime_area: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
     clock: FrameClock,
     curvature: Curvature,
     font_size: FontSize,
@@ -679,10 +682,15 @@ impl App {
         );
         let (x, y) = self.curvature.to_window((x as f32 / w, y as f32 / h));
         let (cell_w, cell_h) = view.layout.cell;
-        view.window.set_ime_cursor_area(
-            PhysicalPosition::new(x * w, y * h),
+        let area = (
+            PhysicalPosition::new((x * w) as i32, (y * h) as i32),
             PhysicalSize::new(cell_w, cell_h),
         );
+        // They answer each time.
+        if self.ime_area != Some(area) {
+            self.ime_area = Some(area);
+            view.window.set_ime_cursor_area(area.0, area.1);
+        }
     }
 
     // ----- Keyboard ------------------------------------------------------------------
@@ -824,8 +832,13 @@ impl App {
     }
 
     fn compose(&mut self, event: Ime) {
-        match event {
-            Ime::Enabled => {}
+        let composing = self.composer.is_composing();
+        let changed = match event {
+            Ime::Enabled => {
+                // It does not know the place yet.
+                self.ime_area = None;
+                true
+            }
             Ime::Preedit(text, _) => {
                 if !text.is_empty() {
                     self.skip_banner();
@@ -834,7 +847,7 @@ impl App {
                         self.session.terminal.scroll_view(isize::MIN);
                     }
                 }
-                self.composer.set_preedit(text);
+                self.composer.set_preedit(text)
             }
             Ime::Commit(text) => {
                 self.skip_banner();
@@ -844,10 +857,16 @@ impl App {
                 } else {
                     self.type_bytes(bytes);
                 }
+                composing
             }
-            Ime::Disabled => self.composer.cancel(),
+            Ime::Disabled => {
+                self.composer.cancel();
+                composing
+            }
+        };
+        if changed {
+            self.clock.changed();
         }
-        self.clock.changed();
     }
 
     // ----- Mouse ---------------------------------------------------------------------

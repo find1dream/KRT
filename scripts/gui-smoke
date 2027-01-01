@@ -139,7 +139,7 @@ sleep 2
 before=$(awk '{print $14 + $15}' /proc/$pid/stat)
 sleep 2
 used=$(($(awk '{print $14 + $15}' /proc/$pid/stat) - before))
-[ "$used" -lt 20 ] || fail "a hidden window used $used ticks in 2 seconds"
+[ "$used" -le 2 ] || fail "a hidden window used $used ticks in 2 seconds"
 wait $pid || fail "hidden window"
 swaymsg -q 'for_window [app_id="krt"] move to workspace 1'
 

@@ -17,8 +17,12 @@ impl Composer {
         !self.preedit.is_empty()
     }
 
-    pub fn set_preedit(&mut self, text: String) {
+    /// Returns whether it is different now. Input methods repeat themselves, for example
+    /// whenever they are told where the cursor is.
+    pub fn set_preedit(&mut self, text: String) -> bool {
+        let changed = self.preedit != text;
         self.preedit = text;
+        changed
     }
 
     /// Ends the composition and returns the bytes for the program.
@@ -48,5 +52,15 @@ mod tests {
         composer.set_preedit("x".into());
         composer.cancel();
         assert_eq!(composer.preedit(), "");
+    }
+
+    /// Otherwise each picture causes an answer of the input method and that the next picture.
+    #[test]
+    fn repeated_text_is_not_a_change() {
+        let mut composer = Composer::default();
+        assert!(!composer.set_preedit(String::new()));
+        assert!(composer.set_preedit("x".into()));
+        assert!(!composer.set_preedit("x".into()));
+        assert!(composer.set_preedit(String::new()));
     }
 }

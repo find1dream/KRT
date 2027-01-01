@@ -225,3 +225,7 @@
     programs draw everything again then. A review suggested to move them like the text; the test
     `the_alternate_screen_does_not_move_images_on_resize` states the opposite on purpose: moving
     would delete images of programs that only draw their text again.
+68. **What an input method repeats is not a change.** With fcitx, each picture told it where the
+    cursor is, its answer caused the next picture, and a resting window with the focus was drawn
+    120 times per second. Version 0.1.0 has this mistake. The containers have no input method, so
+    the window tests cannot show it; it was measured on a desktop with fcitx before and after.

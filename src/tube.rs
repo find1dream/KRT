@@ -110,6 +110,33 @@ mod tests {
         Duration::from_millis(ms)
     }
 
+    fn is_close(beam: Beam, width: f32, height: f32, brightness: f32) -> bool {
+        let wanted = [width, height, brightness];
+        let pairs = [beam.width, beam.height, beam.brightness]
+            .into_iter()
+            .zip(wanted);
+        pairs
+            .into_iter()
+            .all(|(is, wanted)| (is - wanted).abs() < 0.001)
+    }
+
+    #[test]
+    fn the_shape_at_certain_times() {
+        let start = Instant::now();
+        let mut tube = Tube::open(start);
+        assert_eq!(tube.until(), Some(start + ms(400)));
+        assert!(is_close(tube.beam(start), 0.2, LINE, 2.0));
+        assert!(is_close(tube.beam(start + ms(40)), 0.6, 0.271, 1.729));
+        assert!(is_close(tube.beam(start + ms(200)), 1.0, 0.875, 1.125));
+        tube.close(start);
+        assert_eq!(tube.until(), Some(start + ms(260)));
+        assert!(is_close(tube.beam(start), 1.0, 1.0, 1.0));
+        // Half of the way to a line, then half of the way to a dot.
+        assert!(is_close(tube.beam(start + ms(78)), 1.0, 0.25, 1.5));
+        assert!(is_close(tube.beam(start + ms(208)), 0.25, LINE, 1.5));
+        assert!(is_close(tube.beam(start + ms(260)), 0.0, LINE, 1.0));
+    }
+
     #[test]
     fn the_picture_grows_and_then_stays() {
         let start = Instant::now();
