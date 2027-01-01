@@ -6,6 +6,8 @@
 
 mod cell;
 mod grid;
+#[cfg(test)]
+mod picture_tests;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -20,13 +22,15 @@ pub use grid::{Grid, Point};
 use selection::Selection;
 pub use selection::{Anchor, SelectionKind, Span};
 
-use crate::graphics::Graphics;
+use crate::graphics::{Canvas, Graphics, Picture};
 use crate::vt::{Action, Csi, Params, Parser};
 
 /// Replies beyond this are dropped; a program that never reads them cannot use memory.
 const MAX_REPLIES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
 const TAB_WIDTH: usize = 8;
+/// Rows that displaying one image can scroll at most.
+const MAX_IMAGE_SCROLL: usize = 500;
 
 /// Terminal dimensions in cells: at least one row, and at least two columns so that every
 /// wide character fits.
@@ -244,7 +248,28 @@ impl Terminal {
 
     /// Tells programs that ask how many pixels a cell has.
     pub fn set_cell_size(&mut self, cell: (u32, u32)) {
-        self.state.cell = cell;
+        if cell != self.state.cell {
+            self.state.cell = cell;
+            self.state.graphics.rescale(cell);
+            self.state.dirty = true;
+        }
+    }
+
+    /// Images in the visible view, in no particular order.
+    pub fn pictures(&self) -> impl Iterator<Item = Picture<'_>> {
+        let first = self.view_line(0);
+        let lines = first..first + self.size().rows() as u64;
+        self.state.graphics.pictures(self.state.on_alternate, lines)
+    }
+
+    #[cfg(test)]
+    fn picture_count(&self) -> usize {
+        self.state.graphics.placement_count()
+    }
+
+    #[cfg(test)]
+    fn images(&self) -> &[crate::graphics::Image] {
+        self.state.graphics.images()
     }
 
     pub fn size(&self) -> Size {
@@ -454,8 +479,21 @@ impl State {
             return;
         }
         let primary = &mut self.primary;
-        let at = primary.grid.reflow(size, primary.cursor.insertion());
+        let mut anchors = self.graphics.anchors();
+        let at = primary
+            .grid
+            .reflow(size, primary.cursor.insertion(), &mut anchors);
         primary.cursor.insert_at(at, size);
+        let grid = &primary.grid;
+        if !anchors.is_empty() {
+            let text = grid.lines_with_text();
+            self.graphics
+                .follow(&anchors, (self.size.cols(), size.cols()), |lines| {
+                    let next = text.partition_point(|line| *line < lines.start);
+                    text.get(next).is_none_or(|line| *line >= lines.end)
+                });
+        }
+        self.graphics.forget_before(false, grid.first_line());
         let alternate = &mut self.alternate;
         let at = alternate.grid.crop(size, alternate.cursor.insertion());
         alternate.cursor.insert_at(at, size);
@@ -487,13 +525,62 @@ impl State {
             } => self.esc(intermediates, last),
             Action::Osc(body) => self.osc(body),
             Action::Apc(body) => {
-                if let Some(body) = body.strip_prefix(b"G")
-                    && let Some(reply) = self.graphics.execute(body)
-                {
-                    self.reply(reply.as_bytes());
+                if let Some(body) = body.strip_prefix(b"G") {
+                    self.graphics_command(body);
                 }
             }
         }
+    }
+
+    fn graphics_command(&mut self, body: &[u8]) {
+        let canvas = Canvas {
+            alternate: self.on_alternate,
+            top: self.screen().grid.line_number(0),
+            size: self.size,
+            cursor: self.screen().cursor.at,
+            cell: self.cell,
+        };
+        let outcome = self.graphics.execute(body, &canvas);
+        if let Some(reply) = outcome.reply {
+            self.reply(reply.as_bytes());
+        }
+        if let Some((cols, rows)) = outcome.covered {
+            self.move_behind_image(cols as usize, rows as usize);
+        }
+    }
+
+    /// To the right of the last row, or to the next row at the edge. Scrolls if needed.
+    fn move_behind_image(&mut self, cols: usize, rows: usize) {
+        let at = self.cursor().at;
+        let (mut row, mut col) = (at.row + rows.min(MAX_IMAGE_SCROLL) - 1, at.col + cols);
+        if col >= self.size.cols() {
+            col = 0;
+            row += 1;
+        }
+        let last = self.region.end - 1;
+        if at.row <= last {
+            let excess = row.saturating_sub(last);
+            row = row.min(last);
+            if excess > 0 {
+                self.scroll_up(self.region.clone(), excess);
+            }
+        }
+        let row = row.min(self.size.rows() - 1);
+        let cursor = self.cursor();
+        cursor.at = Point { row, col };
+        cursor.pending_wrap = false;
+    }
+
+    /// Line numbers of rows on the screen.
+    fn lines(&self, rows: Range<usize>) -> Range<u64> {
+        let grid = &self.screen().grid;
+        grid.line_number(rows.start)..grid.line_number(rows.end)
+    }
+
+    /// Removes the images on the screen, but not those in the history.
+    fn clear_images(&mut self) {
+        let top = self.screen().grid.line_number(0);
+        self.graphics.clear_from(self.on_alternate, top);
     }
 
     // ----- Printing ------------------------------------------------------------------
@@ -607,13 +694,34 @@ impl State {
         }
     }
 
+    /// `count` may be larger than the region: then everything that leaves it enters the history,
+    /// followed by blank lines.
     fn scroll_up(&mut self, region: Range<usize>, count: usize) {
         // When the whole screen scrolls into the history, lines keep their numbers.
         if region != (0..self.size.rows()) || !self.screen().grid.keeps_history() {
             self.touch(0..self.size.rows());
         }
         let bg = self.cursor().pen.bg;
-        let added = self.screen_mut().grid.scroll_up(region, count, bg);
+        let lines = self.lines(region.clone());
+        let grid = &mut self.screen_mut().grid;
+        let mut added = 0;
+        let mut left = count;
+        while left > 0 {
+            let step = left.min(region.len());
+            added += grid.scroll_up(region.clone(), step, bg);
+            left -= step;
+        }
+        if region.start > 0 {
+            self.graphics
+                .move_up(self.on_alternate, lines, count as u64);
+        } else {
+            if region.end < self.size.rows() {
+                self.graphics
+                    .renumber(self.on_alternate, lines.end, count as u64);
+            }
+            let first = self.screen().grid.first_line();
+            self.graphics.forget_before(self.on_alternate, first);
+        }
         if self.view_offset > 0 {
             // Keep showing the same text while new output arrives.
             self.view_offset = (self.view_offset + added).min(self.screen().grid.history_len());
@@ -623,6 +731,15 @@ impl State {
     fn scroll_down(&mut self, region: Range<usize>, count: usize) {
         self.touch(region.clone());
         let bg = self.cursor().pen.bg;
+        let count = count.min(region.len());
+        let lines = self.lines(region.clone());
+        if region == (0..self.size.rows()) {
+            self.graphics
+                .move_all_down(self.on_alternate, lines, count as u64);
+        } else {
+            self.graphics
+                .move_down(self.on_alternate, lines, count as u64);
+        }
         self.screen_mut().grid.scroll_down(region, count, bg);
     }
 
@@ -872,7 +989,10 @@ impl State {
                 row.wrapped = false;
                 self.cursor().pending_wrap = false;
             }
-            (None, [], b'S') => self.scroll_up(self.region.clone(), count),
+            (None, [], b'S') => {
+                let count = count.min(self.region.len());
+                self.scroll_up(self.region.clone(), count);
+            }
             (None, [], b'T') => self.scroll_down(self.region.clone(), count),
             (None, [], b'X') => {
                 self.erase_cells(at.col..(at.col + count).min(self.size.cols()));
@@ -949,6 +1069,9 @@ impl State {
         self.touch(region.clone());
         let bg = self.cursor().pen.bg;
         let count = count.min(region.len());
+        let lines = self.lines(region.clone());
+        self.graphics
+            .move_up(self.on_alternate, lines, count as u64);
         let cols = self.size.cols();
         let grid = &mut self.screen_mut().grid;
         for target in region.clone() {
@@ -1018,10 +1141,13 @@ impl State {
             }
             2 => {
                 self.erase_rows(0..self.size.rows());
+                self.clear_images();
                 self.cursor().pending_wrap = false;
             }
             3 => {
                 self.screen_mut().grid.clear_history();
+                let first = self.screen().grid.first_line();
+                self.graphics.forget_before(self.on_alternate, first);
                 self.selection = None;
                 self.view_offset = 0;
             }
@@ -1077,6 +1203,7 @@ impl State {
                 self.switch_screen(on, true);
                 if on {
                     self.erase_rows(0..self.size.rows());
+                    self.clear_images();
                 }
             }
             (true, 1048) if on => self.save_cursor(),
@@ -1098,8 +1225,10 @@ impl State {
             self.alternate.cursor = self.primary.cursor;
             self.on_alternate = true;
             self.erase_rows(0..self.size.rows());
+            self.graphics.clear_from(true, 0);
         } else {
             self.on_alternate = false;
+            self.graphics.clear_from(true, 0);
             if restore_cursor {
                 // Not taken from the DECSC slot: this one follows its text on resize.
                 self.modes.origin = self.primary.cursor.origin;

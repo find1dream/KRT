@@ -134,3 +134,14 @@
 43. **Blurring is left to the desktop**, as a program cannot see what is behind its window.
     winit 0.30 only speaks the protocol of KDE. niri 26.04 has window rules for it, so the newer
     `ext-background-effect` protocol is not worth an implementation of its own.
+44. **Placements are anchored to line numbers** that never change while a line exists, so that
+    scrolling into the history costs nothing. Without a history, lines that leave the top
+    keep their numbers too.
+45. **Details the graphics specification leaves open** follow kitty: the cursor ends to the
+    right of the last row of the image, or in the next row at the edge. Images without
+    an id or number are freed with their last placement, as nothing can refer to them. One
+    image scrolls at most 500 rows, and a screen keeps 1024 placements; both limit what a few
+    bytes can cost. Relative placements are refused.
+    Unlike in kitty, inserted and deleted lines move images like other scrolling between
+    margins, and the two screens share images; commands only delete placements on the
+    current one.

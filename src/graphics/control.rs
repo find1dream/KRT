@@ -51,6 +51,12 @@ impl<'a> Control<'a> {
         value.parse().map_err(|_| Malformed)
     }
 
+    /// Like [`Control::number`], also below zero.
+    pub fn signed(&self, key: u8) -> Result<i32, Malformed> {
+        let value = self.value(key).unwrap_or("0");
+        value.parse().map_err(|_| Malformed)
+    }
+
     /// Whether all keys are among `keys`.
     pub fn only_has(&self, keys: &[u8]) -> bool {
         self.pairs.iter().all(|(key, _)| keys.contains(key))

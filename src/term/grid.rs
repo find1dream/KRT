@@ -89,6 +89,21 @@ impl Grid {
         }
     }
 
+    /// Number of the oldest line there is.
+    pub fn first_line(&self) -> u64 {
+        self.evicted
+    }
+
+    /// Number of every line with text, in order.
+    pub fn lines_with_text(&self) -> Vec<u64> {
+        let rows = self.history.iter().chain(&self.screen);
+        (self.evicted..)
+            .zip(rows)
+            .filter(|(_, row)| row.cells.iter().any(|cell| cell.c != ' '))
+            .map(|(number, _)| number)
+            .collect()
+    }
+
     pub fn clear_history(&mut self) {
         self.evicted += self.history.len() as u64;
         self.history.clear();
@@ -118,6 +133,10 @@ impl Grid {
                 row.wrapped = false;
             }
             self.screen.insert(region.end - 1, row);
+        }
+        if region.start == 0 && !self.keeps_history() {
+            // Gone at once, so that lines keep their numbers here too.
+            self.evicted += count as u64;
         }
         if keep { count } else { 0 }
     }
@@ -169,8 +188,21 @@ impl Grid {
         }
     }
 
-    /// Changes the size and rewraps long lines. Returns the new cursor position.
-    pub(super) fn reflow(&mut self, size: Size, cursor: Insertion) -> Insertion {
+    /// Changes the size and rewraps long lines. Returns the new cursor position. `anchors`, a
+    /// line number and a column each, move with the text they are in or behind.
+    pub(super) fn reflow(
+        &mut self,
+        size: Size,
+        cursor: Insertion,
+        anchors: &mut [(u64, usize)],
+    ) -> Insertion {
+        let numbered_from = self.evicted;
+        // Sorted by line, to go through them along with the rows.
+        let mut order: Vec<usize> = (0..anchors.len()).collect();
+        order.sort_unstable_by_key(|index| anchors[*index].0);
+        let mut order = order.into_iter().peekable();
+        // Anchors in the line that is being joined: index, offset, columns behind the text.
+        let mut pending: Vec<(usize, usize, usize)> = Vec::new();
         let old_rows = self.size.rows();
         let old_top = self.history.len();
         let cursor_row = old_top + cursor.row;
@@ -209,6 +241,15 @@ impl Grid {
             if index == cursor_row {
                 cursor_offset = Some(line.len() + cursor.col.min(row.cells.len()));
             }
+            while let Some(anchor) =
+                order.next_if(|anchor| anchors[*anchor].0 <= numbered_from + index as u64)
+            {
+                let (number, col) = anchors[anchor];
+                // The row of one that is partly gone is the first that is left.
+                anchors[anchor].0 = (numbered_from + index as u64) - number;
+                let within = col.min(row.cells.len());
+                pending.push((anchor, line.len() + within, col - within));
+            }
             line.append(&mut row.cells);
             if wrapped {
                 continue;
@@ -223,9 +264,20 @@ impl Grid {
                 let (row, col) = locate(offset);
                 new_cursor = Insertion { row, col };
             }
+            for (anchor, offset, behind) in pending.drain(..) {
+                let (row, col) = locate(offset);
+                let number = numbered_from + row as u64;
+                anchors[anchor] = (number.saturating_sub(anchors[anchor].0), col + behind);
+            }
             if let Some(offset) = top_offset.take() {
                 new_top = locate(offset).0;
             }
+        }
+
+        // Those below the text keep their distance from it.
+        for anchor in order {
+            let number = anchors[anchor].0 + out.len() as u64;
+            anchors[anchor].0 = number - (last + 1) as u64;
         }
 
         // Keep the top row in place, pull rows from history when the window grew, and
@@ -251,8 +303,10 @@ impl Grid {
             self.history_limit,
             self.history_limit.saturating_mul(MAX_REWRAP),
         );
-        for row in out {
-            if self.history_limit > 0 {
+        if self.history_limit == 0 {
+            self.evicted += out.len() as u64;
+        } else {
+            for row in out {
                 self.push_history(row);
             }
         }

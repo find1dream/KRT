@@ -9,9 +9,25 @@ use crate::base64::encode;
 const RED: [u8; 4] = [255, 0, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
 
+fn canvas() -> Canvas {
+    Canvas {
+        alternate: false,
+        top: 0,
+        size: crate::term::Size::new(80, 24),
+        cursor: crate::term::Point::default(),
+        cell: (10, 20),
+    }
+}
+
+impl Graphics {
+    fn run(&mut self, body: &[u8]) -> Option<String> {
+        self.execute(body, &canvas()).reply
+    }
+}
+
 /// Sends one command and returns the reply without its frame.
 fn send(graphics: &mut Graphics, control: &str, data: &[u8]) -> Option<String> {
-    let reply = graphics.execute(format!("{control};{}", encode(data)).as_bytes())?;
+    let reply = graphics.run(format!("{control};{}", encode(data)).as_bytes())?;
     let inner = reply.strip_prefix("\x1b_G")?.strip_suffix("\x1b\\")?;
     Some(inner.to_owned())
 }
@@ -51,7 +67,7 @@ fn png(color: png::ColorType, depth: png::BitDepth, size: (u32, u32), data: &[u8
 #[test]
 fn support_is_detected_without_keeping_an_image() {
     let mut graphics = Graphics::default();
-    let reply = graphics.execute(b"i=31,s=1,v=1,a=q,t=d,f=24;AAAA");
+    let reply = graphics.run(b"i=31,s=1,v=1,a=q,t=d,f=24;AAAA");
     assert_eq!(reply.as_deref(), Some("\x1b_Gi=31;OK\x1b\\"));
     assert!(graphics.images().is_empty());
 }
@@ -213,7 +229,7 @@ fn bad_data_is_refused() {
         assert!(graphics.images().is_empty(), "{control}");
     }
     let mut graphics = Graphics::default();
-    let reply = graphics.execute(b"i=1,s=1,v=1;****");
+    let reply = graphics.run(b"i=1,s=1,v=1;****");
     assert!(reply.is_some_and(|reply| reply.contains("EINVAL")));
 }
 
@@ -246,7 +262,7 @@ fn malformed_commands_are_ignored() {
     ] {
         let mut graphics = Graphics::default();
         assert_eq!(
-            graphics.execute(format!("{body};AAAA").as_bytes()),
+            graphics.run(format!("{body};AAAA").as_bytes()),
             None,
             "{body:?}"
         );
@@ -313,7 +329,7 @@ fn endless_uploads_are_given_up() {
     let chunk = format!("m=1;{}", encode(&vec![0; 3 << 20]));
     send(&mut graphics, "i=1,s=1,v=1,m=1", &[]);
     for _ in 0..3 {
-        assert_eq!(graphics.execute(chunk.as_bytes()), None);
+        assert_eq!(graphics.run(chunk.as_bytes()), None);
     }
     assert!(graphics.pending_bytes() < 8 << 20);
     assert_eq!(code(send(&mut graphics, "m=0", &[])), "EFBIG");
@@ -329,7 +345,7 @@ proptest! {
         for (control, data) in commands {
             send(&mut graphics, &control, &data);
         }
-        graphics.execute(&raw);
+        graphics.run(&raw);
     }
 }
 
@@ -363,7 +379,7 @@ fn cheap_commands_cannot_cause_endless_work() {
     let now = Instant::now();
     let mut decoded = |now| {
         graphics.clear();
-        let replies = (0..20).map(|_| graphics.execute_at(body.as_bytes(), now));
+        let replies = (0..20).map(|_| graphics.execute_at(body.as_bytes(), &canvas(), now).reply);
         replies
             .filter(|reply| reply.as_ref().is_some_and(|reply| reply.contains("OK")))
             .count()

@@ -178,7 +178,7 @@ reflow with the text. Images pass through the phosphor and the CRT effects like 
 - [x] 10. **Receiving images.** APC strings in `vt`; transmission of RGB, RGBA and PNG, also
   compressed and in chunks; queries; replies; memory limit; the window size in pixels
   (`CSI 14 t`, `CSI 16 t`, `TIOCGWINSZ`). Data inside the escape code only.
-- [ ] 11. **Placements.** Display, cursor movement, scrolling, scrollback, erasing, reflow,
+- [x] 11. **Placements.** Display, cursor movement, scrolling, scrollback, erasing, reflow,
   deletion.
 - [ ] 12. **Drawing.** GPU textures, source rectangles, scaling, stacking order, phosphor.
 - [ ] 13. **Placeholders and feature queries**, for tmux and programs that redraw text.
