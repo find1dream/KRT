@@ -48,6 +48,8 @@ const NORMAL: f32 = 0.82;
 pub struct Theme {
     mode: ScreenMode,
     phosphor: [u8; 3],
+    /// Of the background where nothing is lit.
+    opacity: f32,
 }
 
 /// Foreground and background of one cell.
@@ -62,6 +64,7 @@ impl Theme {
         Self {
             mode: config.mode,
             phosphor: config.phosphor.0,
+            opacity: config.opacity.get(),
         }
     }
 
@@ -72,6 +75,10 @@ impl Theme {
             ScreenMode::Mono => self.paint_mono(fg, bg, flags, swap),
             ScreenMode::Color => self.paint_color(fg, bg, flags, swap),
         }
+    }
+
+    pub fn opacity(&self) -> f32 {
+        self.opacity
     }
 
     pub fn reported_colors(&self) -> ReportedColors {
@@ -159,6 +166,7 @@ mod tests {
         Theme::new(&ScreenConfig {
             mode,
             phosphor: Phosphor([200, 100, 0]),
+            ..ScreenConfig::default()
         })
     }
 

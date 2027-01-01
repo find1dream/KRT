@@ -220,9 +220,13 @@ impl App {
         let start = Instant::now();
         // The scale of the monitor is not known yet.
         let (width, height) = self.wanted_surface(1.0).into();
+        let transparent = self.theme.opacity() < 1.0;
         let attributes = Window::default_attributes()
             .with_title("KRT")
             .with_name("krt", "krt")
+            .with_transparent(transparent)
+            // Only KDE listens to this; niri has window rules.
+            .with_blur(transparent)
             .with_inner_size(LogicalSize::<u32>::new(width, height));
         let window = Arc::new(event_loop.create_window(attributes)?);
         window.set_ime_allowed(true);
@@ -249,7 +253,12 @@ impl App {
 
         // Also empties the atlas, whose texture is new.
         self.apply_scale(window.scale_factor());
-        let surface_config = surface_config(&surface, &gpu, window.inner_size())?;
+        let surface_config = surface_config(
+            &surface,
+            &gpu,
+            window.inner_size(),
+            self.theme.opacity() < 1.0,
+        )?;
         surface.configure(&gpu.device, &surface_config);
         let size = (surface_config.width, surface_config.height);
         let view = View {
@@ -878,6 +887,7 @@ fn surface_config(
     surface: &wgpu::Surface<'_>,
     gpu: &Gpu,
     size: PhysicalSize<u32>,
+    transparent: bool,
 ) -> Result<wgpu::SurfaceConfiguration, RenderError> {
     let limit = gpu.max_texture_size();
     let config = surface
@@ -887,14 +897,24 @@ fn surface_config(
             size.height.clamp(1, limit),
         )
         .ok_or(RenderError::NoFormat)?;
-    let format = surface
-        .get_capabilities(&gpu.adapter)
+    let capabilities = surface.get_capabilities(&gpu.adapter);
+    let blended = wgpu::CompositeAlphaMode::PreMultiplied;
+    let alpha_mode = if !transparent {
+        config.alpha_mode
+    } else if capabilities.alpha_modes.contains(&blended) {
+        blended
+    } else {
+        warn!("the desktop or the GPU driver does not support transparent windows");
+        config.alpha_mode
+    };
+    let format = capabilities
         .formats
         .into_iter()
         .find(|format| format.remove_srgb_suffix() != *format)
         .ok_or(RenderError::NoFormat)?;
     Ok(wgpu::SurfaceConfiguration {
         format,
+        alpha_mode,
         present_mode: wgpu::PresentMode::AutoVsync,
         desired_maximum_frame_latency: 1,
         ..config

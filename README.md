@@ -139,6 +139,24 @@ a second after each change; then nothing is drawn until something changes again.
 
 The same file sets the shell, font, window size, scrollback and banner.
 
+### Transparency
+
+With `opacity = 0.8` under `[screen]` the desktop shines through the glass. Text and glow stay
+as bright as before, and cells with a background colour of their own stay opaque.
+
+Blurring what is behind the window is up to the desktop. KDE does it without further settings;
+niri 26.04 or newer needs a rule in its configuration:
+
+```kdl
+window-rule {
+    match app-id="^krt$"
+    draw-border-with-background false
+    background-effect {
+        blur true
+    }
+}
+```
+
 ## Limits
 
 KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, inline images,

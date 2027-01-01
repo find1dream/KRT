@@ -216,11 +216,13 @@ impl Default for FontConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ScreenConfig {
     pub mode: ScreenMode,
     pub phosphor: Phosphor,
+    /// Of the glass where nothing is lit.
+    pub opacity: Level,
 }
 
 impl Default for ScreenConfig {
@@ -228,6 +230,7 @@ impl Default for ScreenConfig {
         Self {
             mode: ScreenMode::default(),
             phosphor: Phosphor::AMBER,
+            opacity: Level(1.0),
         }
     }
 }

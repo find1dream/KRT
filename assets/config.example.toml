@@ -29,6 +29,9 @@ fallback = []
 mode = "mono"
 # "amber", "green", "white" or a colour like "#ffb000".
 phosphor = "amber"
+# Less than 1 lets the desktop shine through where nothing is lit. Blurring it is up to the
+# desktop, see the README.
+opacity = 1.0
 
 # Strength of each effect from 0 (off) to 1.
 [effects]

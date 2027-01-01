@@ -137,7 +137,9 @@ impl TextPass {
         }
         gpu.queue.write_buffer(&self.quads, 0, bytes);
 
-        let [r, g, b] = scene.background.map(linear);
+        // Premultiplied. What is drawn on top is opaque, or light that adds to it.
+        let a = 1.0 - f64::from(scene.transparency);
+        let [r, g, b] = scene.background.map(|channel| linear(channel) * a);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("text"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -145,7 +147,7 @@ impl TextPass {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
                     store: wgpu::StoreOp::Store,
                 },
             })],

@@ -27,6 +27,8 @@ pub(super) struct Quad {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Scene {
     pub(super) background: [u8; 3],
+    /// How much of what is behind the window shows where nothing is drawn.
+    pub(super) transparency: f32,
     pub(super) quads: Vec<Quad>,
     /// Height of a scanline in pixels; grows with the text so it looks the same on
     /// high-resolution monitors.
@@ -118,6 +120,7 @@ impl Scene {
         quads.append(&mut builder.marks);
         Self {
             background,
+            transparency: 1.0 - theme.opacity(),
             quads,
             scanline: (layout.cell.1 + 3) / 7,
         }
@@ -167,7 +170,10 @@ impl Builder<'_> {
         let (x, y) = self.layout.cell_origin(cell.at);
         let wide = cell.flags.contains(Flags::WIDE);
         let width = self.layout.cell.0 * if wide { 2 } else { 1 };
-        if paint.bg != self.background {
+        // On transparent glass black is a colour too, if the program asked for it.
+        let swapped = cell.flags.contains(Flags::INVERSE) != cell.highlighted;
+        let chosen = swapped || cell.bg != Color::Default;
+        if paint.bg != self.background || (chosen && self.theme.opacity() < 1.0) {
             self.area(x, y, width, paint.bg);
         }
         if cell.flags.contains(Flags::HIDDEN) {

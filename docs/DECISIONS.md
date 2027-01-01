@@ -128,3 +128,9 @@
     Images that are kept take at most 256 MB; while one is decoded it needs memory of its own.
 41. **Palettes of odd length are refused before `png` sees them**, because png 0.18.1 panics on
     them, which would end KRT. To be removed when the library is fixed.
+42. **Transparency only applies to glass where nothing is lit.** Text, glow and images are light
+    that is added to what is behind the window; cells with a background of their own are
+    opaque, so that status lines stay readable. The frame around curved glass is opaque.
+43. **Blurring is left to the desktop**, as a program cannot see what is behind its window.
+    winit 0.30 only speaks the protocol of KDE. niri 26.04 has window rules for it, so the newer
+    `ext-background-effect` protocol is not worth an implementation of its own.

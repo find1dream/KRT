@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use krt::config::{Effects, FontConfig, Level, ScreenConfig};
+use krt::config::{Effects, FontConfig, Level, ScreenConfig, ScreenMode};
 use krt::font::Fonts;
 use krt::frame::Afterglow;
 use krt::geometry::{Curvature, Layout};
@@ -302,6 +302,116 @@ fn glow_is_smooth_at_large_sizes() {
         .collect();
     assert!(row[0] > 20, "{row:?}");
     assert!(row.windows(2).all(|pair| pair[1] <= pair[0] + 1), "{row:?}");
+}
+
+/// Effects of every kind, and none at all.
+fn all_kinds() -> [Effects; 3] {
+    let lively = Effects {
+        noise: level(0.5),
+        flicker: level(0.5),
+        ..Effects::default()
+    };
+    [Effects::NONE, Effects::default(), lively]
+}
+
+fn with_opacity(effects: Effects, opacity: f32) -> Screen {
+    Screen {
+        theme: Theme::new(&ScreenConfig {
+            opacity: level(opacity),
+            ..ScreenConfig::default()
+        }),
+        ..Screen::new(effects)
+    }
+}
+
+/// Centre of a cell in the middle rows, where the curvature moves little.
+fn cell_centre(screen: &Screen, row: usize, col: usize) -> (u32, u32) {
+    let (x, y) = screen.layout.cell_origin(krt::term::Point { row, col });
+    let (w, h) = screen.glyphs.metrics().cell;
+    (x + w / 2, y + h / 2)
+}
+
+#[test]
+fn only_the_empty_glass_is_transparent() {
+    // A full block, and a cell with a background of its own.
+    let text = "\x1b[4;10H█\x1b[6;10H\x1b[48;5;8m \x1b[m";
+    for effects in all_kinds() {
+        let mut screen = with_opacity(effects, 0.5);
+        let image = screen.draw(text, &Moment::default());
+        let opaque = with_opacity(effects, 1.0).draw(text, &Moment::default());
+        let alpha = |row, col| {
+            let (x, y) = cell_centre(&screen, row, col);
+            image.pixel(x, y)[3]
+        };
+        assert!(alpha(4, 3).abs_diff(128) <= 1, "{effects:?}");
+        assert_eq!(alpha(3, 9), 255, "text, {effects:?}");
+        assert_eq!(alpha(5, 9), 255, "background, {effects:?}");
+        // Light is added to what is behind the window, so it is not weakened.
+        for (pixel, same) in image.rgba.chunks(4).zip(opaque.rgba.chunks(4)) {
+            for channel in 0..3 {
+                assert!(
+                    pixel[channel].abs_diff(same[channel]) <= 1,
+                    "{pixel:?} {same:?}"
+                );
+            }
+        }
+        if effects.curvature.is_on() {
+            assert_eq!(image.pixel(0, 0)[3], 255, "the frame around the glass");
+        }
+    }
+}
+
+/// Status lines and full-screen programs paint black on purpose.
+#[test]
+fn a_black_background_set_by_the_program_is_opaque() {
+    for mode in [ScreenMode::Mono, ScreenMode::Color] {
+        let mut screen = Screen {
+            theme: Theme::new(&ScreenConfig {
+                mode,
+                opacity: level(0.5),
+                ..ScreenConfig::default()
+            }),
+            ..Screen::new(Effects::NONE)
+        };
+        let (x, y) = cell_centre(&screen, 3, 9);
+        for color in ["40", "48;5;16", "48;2;0;0;0", "7;30;47"] {
+            let text = format!("\x1b[4;10H\x1b[{color}m \x1b[m");
+            let image = screen.draw(&text, &Moment::default());
+            assert_eq!(image.pixel(x, y)[3], 255, "{color}, {mode:?}");
+        }
+        let image = screen.draw("\x1b[4;10H\x1b[31m \x1b[m", &Moment::default());
+        assert!(image.pixel(x, y)[3] < 255, "no background, {mode:?}");
+    }
+}
+
+#[test]
+fn nothing_is_transparent_by_default() {
+    for effects in all_kinds() {
+        let image = draw(effects, "text");
+        assert!(
+            image.rgba.chunks(4).all(|pixel| pixel[3] == 255),
+            "{effects:?}"
+        );
+    }
+}
+
+#[test]
+fn old_text_glows_on_transparent_glass() {
+    let effects = Effects {
+        persistence: level(1.0),
+        ..Effects::NONE
+    };
+    let mut screen = with_opacity(effects, 0.25);
+    screen.draw("\x1b[4;10H█", &Moment::default());
+    let moment = Moment {
+        afterglow: Afterglow::Fade(Duration::from_millis(33)),
+        ..Moment::default()
+    };
+    let image = screen.draw("", &moment);
+    let (x, y) = cell_centre(&screen, 3, 9);
+    let pixel = image.pixel(x, y);
+    assert!(pixel[0] > 50, "{pixel:?}");
+    assert!(pixel[3].abs_diff(64) <= 1, "{pixel:?}");
 }
 
 /// One connection for all tests: the Vulkan loader crashes now and then when several threads

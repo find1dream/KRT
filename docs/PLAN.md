@@ -161,7 +161,7 @@ Still not planned: tabs, splits, Windows and macOS.
 
 ### Transparency
 
-- [ ] 15. **Transparent glass.** `opacity` for the background from 0 to 1, default 1. Text,
+- [x] 15. **Transparent glass.** `opacity` for the background from 0 to 1, default 1. Text,
   glow and images keep their full brightness; cells with a background colour of their own stay
   opaque. The corners outside the curved glass stay as they are. Blur is done by the desktop:
   requested through winit where it can (KDE), through a window rule in niri. At an opacity of

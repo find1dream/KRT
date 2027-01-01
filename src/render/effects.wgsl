@@ -1,4 +1,7 @@
 // The CRT: afterglow, glow, glass and scanlines. All passes cover the whole target.
+//
+// Colours are light, alpha is how much the glass hides of what is behind the window. They are
+// independent: light adds to the background instead of covering it.
 
 struct Settings {
     // Size of the target surface in pixels.
@@ -41,9 +44,9 @@ fn cover(@builtin(vertex_index) index: u32) -> Varying {
 @fragment
 fn fade(in: Varying) -> @location(0) vec4f {
     let at = vec2i(in.position.xy);
-    let lit = textureLoad(picture, at, 0).rgb;
+    let lit = textureLoad(picture, at, 0);
     let old = textureLoad(other, at, 0).rgb;
-    return vec4f(max(lit, old * settings.decay - settings.loss), 1.0);
+    return vec4f(max(lit.rgb, old * settings.decay - settings.loss), lit.a);
 }
 
 // ----- Glow -----
@@ -108,16 +111,17 @@ fn glass(in: Varying) -> @location(0) vec4f {
     let pixel = vec2u(in.position.xy);
     var uv = in.uv;
     var inside = 1.0;
-    var light: vec3f;
+    var surface: vec4f;
     if settings.bulge > 0.0 {
         uv = to_picture(in.uv);
         // Distance to the edge of the picture in pixels, for a smooth border.
         let edge = min(uv, 1.0 - uv) * settings.size;
         inside = clamp(min(edge.x, edge.y) + 0.5, 0.0, 1.0);
-        light = textureSampleLevel(picture, smooth_sampler, uv, 0.0).rgb;
+        surface = textureSampleLevel(picture, smooth_sampler, uv, 0.0);
     } else {
-        light = textureLoad(picture, pixel, 0).rgb;
+        surface = textureLoad(picture, pixel, 0);
     }
+    var light = surface.rgb;
 
     // Scanlines follow the pixels of the monitor, not the curvature: text stays sharp and
     // no moire appears.
@@ -148,5 +152,5 @@ fn glass(in: Varying) -> @location(0) vec4f {
         let grain = random(pixel.x, pixel.y, tick) - 0.5;
         light += (light * 0.5 + 0.01) * grain * settings.noise;
     }
-    return vec4f(mix(bezel, light, inside), 1.0);
+    return mix(vec4f(bezel, 1.0), vec4f(light, surface.a), inside);
 }

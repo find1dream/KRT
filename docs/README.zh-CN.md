@@ -132,6 +132,23 @@ scanlines = 0.2
 
 shell、字体、窗口大小、回滚行数和开机画面也在这个文件里设置。
 
+### 透明背景
+
+在 `[screen]` 下设置 `opacity = 0.8`，桌面就会从玻璃后面透出来。文字和辉光的亮度不变，程序自己
+设了背景色的地方仍然不透明。
+
+窗口后面的模糊效果由桌面负责。KDE 不需要额外设置；niri 26.04 或更新版本需要在它的配置里加一条规则：
+
+```kdl
+window-rule {
+    match app-id="^krt$"
+    draw-border-with-background false
+    background-effect {
+        blur true
+    }
+}
+```
+
 ## 已知限制
 
 KRT 还很年轻，目前是 0.1.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、内嵌图片、彩色

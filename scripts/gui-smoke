@@ -11,7 +11,7 @@ krt=${CARGO_TARGET_DIR:-target}/debug/krt
 export XDG_RUNTIME_DIR=/tmp/krt-runtime
 mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
-printf 'output HEADLESS-1 resolution 1000x700\ndefault_border none\n' > /tmp/sway.conf
+printf 'output HEADLESS-1 resolution 1000x700 bg #3060c0 solid_color\ndefault_border none\n' > /tmp/sway.conf
 SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock sway -c /tmp/sway.conf > "$out/sway.log" 2>&1 &
 sway=$!
 export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
@@ -79,6 +79,17 @@ sleep 1
 wtype -s 300 -k Return
 wait $pid || fail "paste test"
 [ "$(cat /tmp/pasted)" = "from outside" ] || fail "pasting does not work"
+
+# What is behind the window shows through the glass, here at half strength.
+printf '[screen]\nopacity = 0.5\n[effects]\ncurvature = 0\nglow = 0\nvignette = 0\nscanlines = 0\n' > /tmp/glass.toml
+"$krt" -c /tmp/glass.toml -e cat > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 4
+grim "$out/glass.png"
+kill $pid
+wait $pid || true
+blue=$(convert "$out/glass.png" -format '%[fx:int(255*p{500,500}.b)]' info:)
+[ "$blue" -gt 60 ] && [ "$blue" -lt 150 ] || fail "the glass is not half transparent (blue $blue of 192)"
 
 # The configured size holds on a scaled monitor.
 swaymsg -q 'for_window [app_id="krt"] floating enable'
