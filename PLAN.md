@@ -141,5 +141,5 @@ CI, lints and the pre-commit hook exist from the first commit.
 - [x] 7. **CRT effects and frame scheduling.** Examples 3, 10; idle frames are also
   counted in the real program under sway.
 - [x] 8. **Polish.** Banner, font zoom, scale changes, README, icon, desktop entry.
-- [ ] 9. **Packaging and release review.** `flake.nix` with the runtime libraries wrapped
+- [x] 9. **Packaging and release review.** `flake.nix` with the runtime libraries wrapped
   and a launch test; full codebase review; audit, machete, mutants; measurements.

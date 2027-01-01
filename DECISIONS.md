@@ -84,3 +84,7 @@
 28. **Held mouse buttons survive a loss of focus**, because the release normally still arrives
     and the program or the selection needs it. If the window system never sends it, the drag
     lasts until the next click.
+29. **Mutation tests**: in the last sample (every fourth mutant of the parser, terminal, input
+    and theme, 260 in total) 250 of 254 usable mutants were caught. Three of the other four
+    have tests now; the last one (`col > 0` in `add_mark`) cannot change the behaviour, as the
+    first column never holds the right half of a character.

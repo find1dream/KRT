@@ -828,3 +828,38 @@ fn tab_stops_after_growing() {
         assert_eq!(term.cursor().col, col);
     }
 }
+
+#[test]
+fn changes_elsewhere_keep_the_selection() {
+    let mut term = fed(5, 3, "one\r\ntwo");
+    selected(
+        &mut term,
+        SelectionKind::Character,
+        anchor(1, 0, false),
+        anchor(1, 2, true),
+    );
+    term.feed(b"\x1b[1;1Hx\x1b[3;1Hy");
+    assert_eq!(term.selected_text().as_deref(), Some("two"));
+}
+
+#[test]
+fn scrolling_without_history_ends_the_selection() {
+    for (scrollback, sequence) in [(0, "\n"), (100, "\x1b[1;2r\x1b[2;1H\n")] {
+        let mut term = Terminal::new(Size::new(5, 3), scrollback, COLORS);
+        term.feed(b"one\r\ntwo\r\nsix");
+        term.select(SelectionKind::Character, anchor(0, 0, false));
+        term.extend_selection(anchor(0, 2, true));
+        assert!(term.selection().is_some());
+        term.feed(sequence.as_bytes());
+        assert!(term.selection().is_none(), "{scrollback}");
+    }
+}
+
+#[test]
+fn unread_replies_are_limited_but_not_too_early() {
+    let mut term = term(5, 2);
+    term.feed(&b"\x1b[5n".repeat(10_000));
+    assert_eq!(term.take_replies().len(), 40_000);
+    term.feed(&b"\x1b[5n".repeat(100_000));
+    assert_eq!(term.take_replies().len(), 64 * 1024);
+}
