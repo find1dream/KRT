@@ -1,11 +1,13 @@
 pub mod app;
 pub mod banner;
+pub mod base64;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
 pub mod font;
 pub mod frame;
 pub mod geometry;
+pub mod graphics;
 pub mod input;
 pub mod pty;
 pub mod render;

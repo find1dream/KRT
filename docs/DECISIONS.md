@@ -113,3 +113,18 @@
     to the English-only rule. The English one is the original.
 36. **The top level holds only what tools look for there.** `CLAUDE.md` is in `.claude/`, the
     plan and decisions are in `docs/`, the example configuration is in `assets/`.
+37. **Images use the kitty graphics protocol**, not Sixel: it has true colours and
+    transparency, and the programs the user wants (yazi, mpv) support it.
+38. **Images are accepted only inside the escape code** (`t=d`). Files and shared memory are
+    refused without looking at the payload, as the specification allows, so that remote
+    programs cannot learn anything about local files. mpv and remote programs work this way.
+39. **`png` and `flate2` decode images.** Both are pure Rust with the `miniz_oxide` backend;
+    `png` needs `flate2` anyway. Own decoders would only add risk, since images come from
+    untrusted programs.
+40. **Decompressing images has an allowance**: 512 MB at once and 256 MB per second after that;
+    beyond it images are refused with `EBUSY`. A reviewer kept the processor busy for minutes
+    with a few kilobytes. Uncompressed data is not limited, as it costs the program as much.
+    Compressed video beyond that, 1080p at more than about 30 frames per second, loses frames.
+    Images that are kept take at most 256 MB; while one is decoded it needs memory of its own.
+41. **Palettes of odd length are refused before `png` sees them**, because png 0.18.1 panics on
+    them, which would end KRT. To be removed when the library is fixed.

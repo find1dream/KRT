@@ -268,7 +268,8 @@ impl App {
             retry_at: None,
             instance,
         };
-        self.session.resize(view.layout.size);
+        self.session
+            .fit(view.layout.size, self.glyphs.metrics().cell);
         Ok(view)
     }
 
@@ -332,7 +333,8 @@ impl App {
         let surface = (view.surface_config.width, view.surface_config.height);
         view.layout = self.layout_for(surface);
         view.renderer.resize(surface);
-        self.session.resize(view.layout.size);
+        self.session
+            .fit(view.layout.size, self.glyphs.metrics().cell);
         self.view = Some(view);
         self.clock.changed();
     }

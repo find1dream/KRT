@@ -245,3 +245,15 @@ fn a_missing_directory_is_an_error() {
     };
     assert!(error.to_string().contains("/no/such/directory"), "{error}");
 }
+
+#[test]
+fn programs_see_the_size_in_pixels() {
+    let mut session = start(
+        r#"read _; perl -e 'ioctl(STDIN, 0x5413, $w = ""); print "<", join(" ", unpack("S4", $w)), ">"'"#,
+    );
+    session.fit(Size::new(90, 20), (11, 21));
+    session.write(b"\n".to_vec());
+    finish(&mut session);
+    let text = session.terminal.screen_text();
+    assert!(text.contains("<20 90 990 420>"), "{text}");
+}

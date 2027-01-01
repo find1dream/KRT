@@ -29,6 +29,8 @@ pub enum Progress {
 pub struct Session {
     pub terminal: Terminal,
     pty: Pty,
+    /// Width and height of a cell in pixels, zero while unknown.
+    cell: (u32, u32),
     /// Output that was received but not processed when the time budget ran out.
     backlog: Vec<u8>,
     closed: bool,
@@ -46,6 +48,7 @@ impl Session {
         Ok(Self {
             terminal: Terminal::new(size, scrollback, colors),
             pty: Pty::spawn(command, size, notify)?,
+            cell: (0, 0),
             backlog: Vec::new(),
             closed: false,
             drain_until: None,
@@ -116,11 +119,18 @@ impl Session {
     }
 
     pub fn resize(&mut self, size: Size) {
-        if size == self.terminal.size() {
+        self.fit(size, self.cell);
+    }
+
+    /// Changes the size of the screen and how many pixels a cell has, and tells the program.
+    pub fn fit(&mut self, size: Size, cell: (u32, u32)) {
+        if size == self.terminal.size() && cell == self.cell {
             return;
         }
+        self.cell = cell;
+        self.terminal.set_cell_size(cell);
         self.terminal.resize(size);
-        if let Err(error) = self.pty.resize(size) {
+        if let Err(error) = self.pty.resize(size, cell) {
             warn!(%error, "the program was not told about the new size");
         }
     }

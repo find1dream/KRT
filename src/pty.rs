@@ -91,7 +91,7 @@ impl Pty {
             return Err(PtyError::Directory(directory.clone()));
         }
         let pair = native_pty_system()
-            .openpty(pty_size(size))
+            .openpty(pty_size(size, (0, 0)))
             .map_err(|error| PtyError::Open(error.into()))?;
 
         let argv = if command.argv.is_empty() {
@@ -190,9 +190,10 @@ impl Pty {
         Ok(())
     }
 
-    pub fn resize(&self, size: Size) -> Result<(), PtyError> {
+    /// `cell` is the width and height of a cell in pixels, zero if unknown.
+    pub fn resize(&self, size: Size, cell: (u32, u32)) -> Result<(), PtyError> {
         self.master
-            .resize(pty_size(size))
+            .resize(pty_size(size, cell))
             .map_err(|error| PtyError::Resize(error.into()))
     }
 }
@@ -208,13 +209,14 @@ impl Drop for Pty {
     }
 }
 
-fn pty_size(size: Size) -> PtySize {
+fn pty_size(size: Size, cell: (u32, u32)) -> PtySize {
+    let pixels = |count: usize, cell: u32| u16::try_from(count * cell as usize).unwrap_or(u16::MAX);
     PtySize {
         // `Size` was built from values that fit into u16.
         rows: size.rows() as u16,
         cols: size.cols() as u16,
-        pixel_width: 0,
-        pixel_height: 0,
+        pixel_width: pixels(size.cols(), cell.0),
+        pixel_height: pixels(size.rows(), cell.1),
     }
 }
 

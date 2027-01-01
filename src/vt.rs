@@ -6,10 +6,11 @@
 
 const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 4;
-/// Large enough for clipboard writes (OSC 52), small enough to bound memory.
+/// Limit for every string. Large enough for clipboard writes (OSC 52), small enough to bound memory.
 const MAX_OSC: usize = 1 << 20;
-/// OSC buffers that grew beyond this are released after use.
-const KEEP_OSC: usize = 4096;
+/// String buffers that grew beyond this are released after use. Images arrive in many strings
+/// of 4 KiB.
+const KEEP_STRING: usize = 8192;
 
 /// One decoded unit of terminal output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum Action<'a> {
     Esc { intermediates: &'a [u8], last: u8 },
     /// The body of an operating system command, without introducer and terminator.
     Osc(&'a [u8]),
+    /// The body of an application program command, without introducer and terminator.
+    Apc(&'a [u8]),
 }
 
 /// A control sequence.
@@ -96,7 +99,8 @@ enum State {
     CsiIntermediate,
     CsiIgnore,
     Osc,
-    /// DCS, SOS, PM and APC strings are recognized and discarded.
+    Apc,
+    /// DCS, SOS and PM strings are recognized and discarded.
     IgnoredString,
 }
 
@@ -111,8 +115,9 @@ pub struct Parser {
     params: Params,
     /// Whether the parameter being read still fits into `params`.
     param_overflow: bool,
-    osc: Vec<u8>,
-    osc_overflow: bool,
+    /// Body of the OSC or APC in progress.
+    string: Vec<u8>,
+    string_overflow: bool,
 }
 
 impl Default for Parser {
@@ -131,15 +136,27 @@ impl Parser {
             intermediate_len: 0,
             params: Params::new(),
             param_overflow: false,
-            osc: Vec::new(),
-            osc_overflow: false,
+            string: Vec::new(),
+            string_overflow: false,
         }
     }
 
     /// Consumes `bytes`, calling `sink` for every complete action.
     pub fn advance(&mut self, bytes: &[u8], sink: &mut impl FnMut(Action<'_>)) {
-        for &byte in bytes {
+        let mut rest = bytes;
+        while let Some((&byte, after)) = rest.split_first() {
+            if self.state == State::Apc {
+                // Images are megabytes long, so this does not go byte by byte.
+                let end = rest.iter().position(|byte| *byte < 0x20);
+                let (body, after) = rest.split_at(end.unwrap_or(rest.len()));
+                if !body.is_empty() {
+                    self.push_string(body);
+                    rest = after;
+                    continue;
+                }
+            }
             self.step(byte, sink);
+            rest = after;
         }
     }
 
@@ -158,7 +175,7 @@ impl Parser {
         match byte {
             // ESC ends strings and restarts any other sequence.
             0x1b => {
-                self.finish_osc(sink);
+                self.finish_string(sink);
                 self.enter_escape();
                 return;
             }
@@ -173,7 +190,8 @@ impl Parser {
         match self.state {
             State::Ground | State::Utf8 { .. } => self.ground(byte, sink),
             State::Osc => self.osc_byte(byte, sink),
-            State::IgnoredString => {}
+            // Controls inside a string; the rest was handled in `advance`.
+            State::Apc | State::IgnoredString => {}
             _ => self.sequence_byte(byte, sink),
         }
     }
@@ -249,12 +267,9 @@ impl Parser {
     fn escape_byte(&mut self, byte: u8, sink: &mut impl FnMut(Action<'_>)) {
         match byte {
             b'[' => self.state = State::CsiEntry,
-            b']' => {
-                self.osc.clear();
-                self.osc_overflow = false;
-                self.state = State::Osc;
-            }
-            b'P' | b'X' | b'^' | b'_' => self.state = State::IgnoredString,
+            b']' => self.start_string(State::Osc),
+            b'_' => self.start_string(State::Apc),
+            b'P' | b'X' | b'^' => self.state = State::IgnoredString,
             0x20..=0x2f => {
                 self.push_intermediate(byte);
                 self.state = State::EscapeIntermediate;
@@ -340,28 +355,43 @@ impl Parser {
         }
     }
 
-    fn osc_byte(&mut self, byte: u8, sink: &mut impl FnMut(Action<'_>)) {
-        match byte {
-            0x07 => {
-                self.finish_osc(sink);
-                self.state = State::Ground;
-            }
-            0x00..=0x1f => {}
-            _ if self.osc.len() == MAX_OSC => self.osc_overflow = true,
-            _ => self.osc.push(byte),
+    fn start_string(&mut self, state: State) {
+        self.string.clear();
+        self.string_overflow = false;
+        self.state = state;
+    }
+
+    fn push_string(&mut self, bytes: &[u8]) {
+        if self.string.len() + bytes.len() > MAX_OSC {
+            self.string_overflow = true;
+        } else {
+            self.string.extend_from_slice(bytes);
         }
     }
 
-    /// Delivers a pending OSC. Oversized ones are dropped rather than truncated.
-    fn finish_osc(&mut self, sink: &mut impl FnMut(Action<'_>)) {
-        if self.state != State::Osc {
-            return;
+    fn osc_byte(&mut self, byte: u8, sink: &mut impl FnMut(Action<'_>)) {
+        match byte {
+            0x07 => {
+                self.finish_string(sink);
+                self.state = State::Ground;
+            }
+            0x00..=0x1f => {}
+            _ => self.push_string(&[byte]),
         }
-        if !self.osc_overflow {
-            sink(Action::Osc(&self.osc));
+    }
+
+    /// Delivers a pending string. Oversized ones are dropped rather than truncated.
+    fn finish_string(&mut self, sink: &mut impl FnMut(Action<'_>)) {
+        let action = match self.state {
+            State::Osc => Action::Osc(&self.string),
+            State::Apc => Action::Apc(&self.string),
+            _ => return,
+        };
+        if !self.string_overflow {
+            sink(action);
         }
-        self.osc.clear();
-        self.osc.shrink_to(KEEP_OSC);
+        self.string.clear();
+        self.string.shrink_to(KEEP_STRING);
     }
 }
 
@@ -398,6 +428,7 @@ mod tests {
                     out.push(format!("esc {inter:?} {}", char::from(last)));
                 }
                 Action::Osc(body) => out.push(format!("osc {}", String::from_utf8_lossy(body))),
+                Action::Apc(body) => out.push(format!("apc {}", String::from_utf8_lossy(body))),
             });
         }
         out
@@ -413,6 +444,27 @@ mod tests {
             trace(b"ab\r\nc"),
             ["print ab", "exec 0d", "exec 0a", "print c"]
         );
+    }
+
+    #[test]
+    fn application_commands() {
+        assert_eq!(
+            trace(b"a\x1b_Gi=1;AA==\x1b\\b"),
+            ["print a", "apc Gi=1;AA==", "esc \"\" \\", "print b"]
+        );
+        // Unlike an OSC it does not end with BEL. Controls are not part of it.
+        assert_eq!(trace(b"\x1b_a\x07\nb\x1b\\"), ["apc ab", "esc \"\" \\"]);
+        assert_eq!(trace(b"\x1b_abc\x18d"), ["print d"]);
+        assert_eq!(trace(b"\x1b_abc\x18\x1b_d\x1b"), ["apc d"]);
+        // The other strings are still ignored.
+        assert_eq!(
+            trace(b"\x1bPa\x1b\\\x1b^b\x1b\\\x1bXc\x1b\\"),
+            vec!["esc \"\" \\"; 3]
+        );
+        let mut long = b"\x1b_".to_vec();
+        long.resize(MAX_OSC + 100, b'A');
+        long.extend_from_slice(b"\x1b\\x");
+        assert_eq!(trace(&long), ["esc \"\" \\", "print x"]);
     }
 
     #[test]
@@ -497,7 +549,7 @@ mod tests {
             bytes in prop::collection::vec(
                 prop_oneof![
                     any::<u8>(),
-                    prop::sample::select(b"\x1b\x1b\x1b[]?;:0123m\x07\\P".to_vec()),
+                    prop::sample::select(b"\x1b\x1b\x1b[]?;:0123m\x07\x18\\P_".to_vec()),
                 ],
                 0..200,
             ),

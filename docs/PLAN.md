@@ -144,3 +144,42 @@ CI, lints and the pre-commit hook exist from the first commit.
 - [x] 8. **Polish.** Banner, font zoom, scale changes, README, icon, desktop entry.
 - [x] 9. **Packaging and release review.** `flake.nix` with the runtime libraries wrapped
   and a launch test; full codebase review; audit, machete, mutants; measurements.
+
+## Version 2
+
+Agreed with the user on 2027-01-01, in this order; everything is for everyday comfort.
+
+0. A transparent background, blurred by the desktop. Small, so it comes before placing images.
+1. Images through the kitty graphics protocol, which also lets `mpv --vo=kitty` play video.
+2. Configuration that takes effect at once; power saving that follows the battery.
+3. Drawing only what changed; less graphics memory.
+4. Presets that imitate real machines, power-on and power-off animations, a shadow mask.
+5. Searching the scrollback, opening links, colour emoji.
+6. Releases to download, AUR, nixpkgs.
+
+Still not planned: tabs, splits, Windows and macOS.
+
+### Transparency
+
+- [ ] 15. **Transparent glass.** `opacity` for the background from 0 to 1, default 1. Text,
+  glow and images keep their full brightness; cells with a background colour of their own stay
+  opaque. The corners outside the curved glass stay as they are. Blur is done by the desktop:
+  requested through winit where it can (KDE), through a window rule in niri. At an opacity of
+  1 nothing changes, also not in cost.
+
+### Images
+
+Specification: <https://sw.kovidgoyal.net/kitty/graphics-protocol/>, read on 2027-01-01.
+
+`graphics` is core logic without IO: it parses commands, decodes pixels and keeps images
+within a memory limit. Placements are anchored to lines of the grid, so that they scroll and
+reflow with the text. Images pass through the phosphor and the CRT effects like text.
+
+- [x] 10. **Receiving images.** APC strings in `vt`; transmission of RGB, RGBA and PNG, also
+  compressed and in chunks; queries; replies; memory limit; the window size in pixels
+  (`CSI 14 t`, `CSI 16 t`, `TIOCGWINSZ`). Data inside the escape code only.
+- [ ] 11. **Placements.** Display, cursor movement, scrolling, scrollback, erasing, reflow,
+  deletion.
+- [ ] 12. **Drawing.** GPU textures, source rectangles, scaling, stacking order, phosphor.
+- [ ] 13. **Placeholders and feature queries**, for tmux and programs that redraw text.
+- [ ] 14. **Animation.**

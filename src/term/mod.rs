@@ -20,6 +20,7 @@ pub use grid::{Grid, Point};
 use selection::Selection;
 pub use selection::{Anchor, SelectionKind, Span};
 
+use crate::graphics::Graphics;
 use crate::vt::{Action, Csi, Params, Parser};
 
 /// Replies beyond this are dropped; a program that never reads them cannot use memory.
@@ -209,6 +210,9 @@ struct State {
     modes: Modes,
     cursor_shape: CursorShape,
     last_printed: Option<char>,
+    /// Width and height in pixels, zero while unknown.
+    cell: (u32, u32),
+    graphics: Graphics,
     colors: ReportedColors,
     replies: Vec<u8>,
     events: Vec<Event>,
@@ -236,6 +240,11 @@ impl Terminal {
 
     pub fn resize(&mut self, size: Size) {
         self.state.resize(size);
+    }
+
+    /// Tells programs that ask how many pixels a cell has.
+    pub fn set_cell_size(&mut self, cell: (u32, u32)) {
+        self.state.cell = cell;
     }
 
     pub fn size(&self) -> Size {
@@ -389,6 +398,8 @@ impl State {
             cursor_shape: CursorShape::default(),
             last_printed: None,
             colors,
+            cell: (0, 0),
+            graphics: Graphics::default(),
             replies: Vec::new(),
             events: Vec::new(),
             dirty: true,
@@ -475,6 +486,13 @@ impl State {
                 last,
             } => self.esc(intermediates, last),
             Action::Osc(body) => self.osc(body),
+            Action::Apc(body) => {
+                if let Some(body) = body.strip_prefix(b"G")
+                    && let Some(reply) = self.graphics.execute(body)
+                {
+                    self.reply(reply.as_bytes());
+                }
+            }
         }
     }
 
@@ -726,8 +744,24 @@ impl State {
     }
 
     /// Full reset. Scrollback survives, as it is the user's rather than the program's.
+    /// Answers `CSI 14 t`, `16 t` and `18 t`.
+    fn report_size(&mut self, what: u16) {
+        let (rows, cols) = (self.size.rows(), self.size.cols());
+        let (width, height) = (self.cell.0 as usize, self.cell.1 as usize);
+        let report = match what {
+            14 if width > 0 => format!("\x1b[4;{};{}t", rows * height, cols * width),
+            16 if width > 0 => format!("\x1b[6;{height};{width}t"),
+            18 => format!("\x1b[8;{rows};{cols}t"),
+            _ => return,
+        };
+        self.reply(report.as_bytes());
+    }
+
     fn reset(&mut self) {
-        let fresh = Self::new(self.size, self.history_limit, self.colors);
+        let fresh = Self {
+            cell: self.cell,
+            ..Self::new(self.size, self.history_limit, self.colors)
+        };
         self.on_alternate = false;
         self.cursor().pen = Pen::default();
         self.erase_rows(0..self.size.rows());
@@ -735,10 +769,13 @@ impl State {
             primary,
             replies,
             events,
+            mut graphics,
             ..
         } = std::mem::replace(self, fresh);
         self.primary.grid = primary.grid;
         self.replies = replies;
+        graphics.clear();
+        self.graphics = graphics;
         self.events = events;
     }
 
@@ -899,10 +936,7 @@ impl State {
             }
             (None, [], b's') => self.save_cursor(),
             (None, [], b'u') => self.restore_cursor(),
-            (None, [], b't') if p.get_or(0, 0) == 18 => {
-                let (rows, cols) = (self.size.rows(), self.size.cols());
-                self.reply(format!("\x1b[8;{rows};{cols}t").as_bytes());
-            }
+            (None, [], b't') => self.report_size(p.get_or(0, 0)),
             // Everything else, including the kitty keyboard protocol (`CSI = 5 u`), is
             // ignored. It must never show up as text.
             _ => {}

@@ -960,3 +960,42 @@ fn rewrapping_does_not_raise_the_limit_for_good() {
     }
     assert!((100..=105).contains(&term.state.screen().grid.history_len()));
 }
+
+#[test]
+fn sizes_in_pixels() {
+    let mut term = fed(80, 24, "\x1b[14t\x1b[16t");
+    assert!(term.take_replies().is_empty(), "not known yet");
+    term.set_cell_size((11, 20));
+    term.feed(b"\x1b[14t\x1b[16t");
+    assert_eq!(term.take_replies(), b"\x1b[4;480;880t\x1b[6;20;11t");
+    // A reset does not change the window.
+    term.feed(b"\x1bc\x1b[16t");
+    assert_eq!(term.take_replies(), b"\x1b[6;20;11t");
+}
+
+/// How programs find out whether images are supported.
+#[test]
+fn image_queries_are_answered_in_order() {
+    let mut term = fed(80, 24, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    let replies = String::from_utf8(term.take_replies()).unwrap();
+    assert!(
+        replies.starts_with("\x1b_Gi=31;OK\x1b\\\x1b[?"),
+        "{replies:?}"
+    );
+    assert_eq!(term.screen_text(), "");
+    // Other application commands are ignored.
+    term.feed(b"\x1b_X\x1b\\");
+    assert!(term.take_replies().is_empty());
+}
+
+/// Otherwise a reset after each image would lift the limit for decompression.
+#[test]
+fn a_reset_keeps_the_limits_for_images() {
+    let image = "\x1b_Ga=t,I=1,s=1,v=1;AAAAAA==\x1b\\";
+    let mut term = fed(10, 1, &format!("{image}\x1bc{image}"));
+    let replies = String::from_utf8(term.take_replies()).unwrap();
+    assert!(
+        replies.contains("i=1,") && replies.contains("i=2,"),
+        "{replies:?}"
+    );
+}
