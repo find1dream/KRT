@@ -1,12 +1,14 @@
 #!/bin/sh
 # Mutation tests of the core modules. Runs inside the container (see scripts/dev).
-# Usage: scripts/dev scripts/mutants [OUTPUT_DIRECTORY]
+# Usage: scripts/dev scripts/mutants [OUTPUT_DIRECTORY [CARGO_MUTANTS_OPTIONS...]]
+# All of them take hours; `--shard 0/4` tries every fourth.
 set -eu
 out=${1:-/target/mutants}
 mkdir -p "$out"
+[ $# -gt 0 ] && shift
 # Each parallel build needs its own target directory.
 unset CARGO_TARGET_DIR
-exec cargo mutants -o "$out" -j 2 --timeout 60 \
+exec cargo mutants -o "$out" -j 1 --timeout 60 "$@" \
     -f src/vt.rs -f 'src/term/*.rs' -f 'src/input/*.rs' -f src/geometry.rs -f src/frame.rs \
     -f src/theme.rs -f src/config.rs -f src/cli.rs -f src/banner.rs -f src/clipboard.rs \
     -- --lib

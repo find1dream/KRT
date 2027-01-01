@@ -4,6 +4,8 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  KRT_DEV_CPUS: 4
 jobs:
   check:
     runs-on: ubuntu-latest

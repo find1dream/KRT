@@ -511,14 +511,7 @@ fn selection_survives_scrolling_but_not_changes() {
 
 #[test]
 fn a_word_continues_behind_a_wide_character_that_wrapped() {
-    let mut terminal = Terminal::new(
-        Size::new(5, 4),
-        10,
-        ReportedColors {
-            foreground: [255; 3],
-            background: [0; 3],
-        },
-    );
+    let mut terminal = Terminal::new(Size::new(5, 4), 10, WHITE_ON_BLACK);
     terminal.feed("中文中文".as_bytes());
     let at = Anchor {
         line: terminal.view_line(0),
@@ -531,14 +524,7 @@ fn a_word_continues_behind_a_wide_character_that_wrapped() {
 
 #[test]
 fn a_huge_selection_does_not_slow_down_output() {
-    let mut terminal = Terminal::new(
-        Size::new(100, 30),
-        20_000,
-        ReportedColors {
-            foreground: [255; 3],
-            background: [0; 3],
-        },
-    );
+    let mut terminal = Terminal::new(Size::new(100, 30), 20_000, WHITE_ON_BLACK);
     terminal.feed("a".repeat(300_000).as_bytes());
     terminal.feed(&b"\r\n".repeat(40));
     terminal.scroll_view(60);
@@ -617,5 +603,228 @@ fn cursor_shapes() {
     ] {
         let term = fed(10, 2, &format!("\x1b[6 q\x1b[{code} q"));
         assert_eq!(term.cursor_shape(), shape, "{code}");
+    }
+}
+
+/// Styles as xterm documents them: on, off, and what stays untouched.
+#[test]
+fn styles_switch_on_and_off() {
+    let pen = |sgr: &str| fed(10, 1, &format!("\x1b[{sgr}mx")).row(0).cells[0].flags;
+    for (on, off, flag) in [
+        (1, 22, Flags::BOLD),
+        (2, 22, Flags::DIM),
+        (3, 23, Flags::ITALIC),
+        (4, 24, Flags::UNDERLINE),
+        (21, 24, Flags::UNDERLINE),
+        (7, 27, Flags::INVERSE),
+        (8, 28, Flags::HIDDEN),
+        (9, 29, Flags::STRIKE),
+    ] {
+        assert_eq!(pen(&on.to_string()), flag, "{on}");
+        assert_eq!(pen(&format!("{on};{off}")), Flags::default(), "{off}");
+        assert_eq!(pen(&format!("{on};0")), Flags::default(), "{on};0");
+        assert_eq!(pen(&format!("{on};39;49")), flag, "{on};39;49");
+    }
+    assert_eq!(pen("4:0"), Flags::default());
+    assert_eq!(pen("4:3"), Flags::UNDERLINE);
+    let all = "1;2;3;4;7;8;9";
+    assert!(!pen(&format!("{all};27")).contains(Flags::INVERSE));
+    assert!(pen(&format!("{all};27")).contains(Flags::HIDDEN));
+}
+
+#[test]
+fn colours_by_number() {
+    let colors = |sgr: &str| {
+        let term = fed(10, 1, &format!("\x1b[{sgr}mx"));
+        let cell = &term.row(0).cells[0];
+        (cell.fg, cell.bg)
+    };
+    for n in 0..8u8 {
+        let (normal, bright) = (Color::Indexed(n), Color::Indexed(n + 8));
+        assert_eq!(colors(&(30 + n).to_string()), (normal, Color::Default));
+        assert_eq!(colors(&(40 + n).to_string()), (Color::Default, normal));
+        assert_eq!(colors(&(90 + n).to_string()), (bright, Color::Default));
+        assert_eq!(colors(&(100 + n).to_string()), (Color::Default, bright));
+    }
+    assert_eq!(
+        colors("31;42;39"),
+        (Color::Default, Color::Indexed(2)),
+        "39 resets the foreground only"
+    );
+    assert_eq!(colors("31;42;49"), (Color::Indexed(1), Color::Default));
+}
+
+/// Where the cursor ends up in a 20x10 terminal, starting at row 4, column 5 (from zero).
+#[test]
+fn cursor_movement() {
+    for (sequence, row, col) in [
+        ("\x08", 4, 4),
+        ("\x1b[A", 3, 5),
+        ("\x1b[2A", 2, 5),
+        ("\x1b[3B", 7, 5),
+        ("\x1b[3e", 7, 5),
+        ("\x1b[C", 4, 6),
+        ("\x1b[4C", 4, 9),
+        ("\x1b[4a", 4, 9),
+        ("\x1b[99C", 4, 19),
+        ("\x1b[2D", 4, 3),
+        ("\x1b[99D", 4, 0),
+        ("\x1b[2E", 6, 0),
+        ("\x1b[2F", 2, 0),
+        ("\x1b[9G", 4, 8),
+        ("\x1b[9`", 4, 8),
+        ("\x1b[9d", 8, 5),
+        ("\x1b[3;7H", 2, 6),
+        ("\x1b[3;7f", 2, 6),
+        ("\x1b[H", 0, 0),
+        ("\x1b[I", 4, 8),
+        ("\x1b[2I", 4, 16),
+        ("\x1b[Z", 4, 0),
+        ("\x1bD", 5, 5),
+        ("\x1bE", 5, 0),
+        ("\x1bM", 3, 5),
+        ("\n", 5, 5),
+        ("\x0b", 5, 5),
+        ("\r", 4, 0),
+        ("\x1b[20h\n", 5, 0),
+        ("\x1b[20h\x1b[20l\n", 5, 5),
+    ] {
+        let term = fed(20, 10, &format!("\x1b[5;6H{sequence}"));
+        assert_eq!(term.cursor(), at(row, col), "{sequence:?}");
+    }
+}
+
+#[test]
+fn every_way_to_save_and_restore_the_cursor() {
+    for (save, restore) in [
+        ("\x1b7", "\x1b8"),
+        ("\x1b[s", "\x1b[u"),
+        ("\x1b[?1048h", "\x1b[?1048l"),
+    ] {
+        let term = fed(
+            20,
+            5,
+            &format!("\x1b[3;4H\x1b[1m{save}\x1b[0m\x1b[H{restore}x"),
+        );
+        assert_eq!(term.cursor(), at(2, 4), "{save:?}");
+        assert_eq!(term.row(2).cells[3].flags, Flags::BOLD, "{save:?}");
+    }
+}
+
+/// Erasing, inserting, deleting and scrolling in a screen of `abcde` lines.
+#[test]
+fn editing() {
+    let start = "abcde\r\nfghij\r\nklmno\x1b[2;3H";
+    for (sequence, expected) in [
+        ("\x1b[K", "abcde\nfg\nklmno"),
+        ("\x1b[0K", "abcde\nfg\nklmno"),
+        ("\x1b[1K", "abcde\n   ij\nklmno"),
+        ("\x1b[2K", "abcde\n\nklmno"),
+        ("\x1b[7K", "abcde\nfghij\nklmno"),
+        ("\x1b[J", "abcde\nfg"),
+        ("\x1b[1J", "\n   ij\nklmno"),
+        ("\x1b[2J", ""),
+        ("\x1b[X", "abcde\nfg ij\nklmno"),
+        ("\x1b[2X", "abcde\nfg  j\nklmno"),
+        ("\x1b[@", "abcde\nfg hi\nklmno"),
+        ("\x1b[2P", "abcde\nfgj\nklmno"),
+        ("\x1b[L", "abcde\n\nfghij"),
+        ("\x1b[M", "abcde\nklmno"),
+        ("\x1b[S", "fghij\nklmno"),
+        ("\x1b[T", "\nabcde\nfghij"),
+        ("\x1b[4hX\x1b[4lY", "abcde\nfgXYi\nklmno"),
+        // Outside the scrolling region nothing is inserted or deleted.
+        ("\x1b[2;3r\x1b[HZ\x1b[L", "Zbcde\nfghij\nklmno"),
+        ("\x1b[2;3r\x1b[HZ\x1b[M", "Zbcde\nfghij\nklmno"),
+        ("\x1b[2;3r\x1b[S", "abcde\nklmno"),
+        ("\x1b[2;3r\x1b[T", "abcde\n\nfghij"),
+    ] {
+        let text = screen(5, 3, &format!("{start}{sequence}"));
+        assert_eq!(text, expected, "{sequence:?}");
+    }
+}
+
+#[test]
+fn scrolling_regions_keep_the_cursor_inside() {
+    // Up and down stop at the edges of the region if the cursor is inside.
+    let row = |text: &str| fed(10, 10, &format!("\x1b[3;6r{text}")).cursor().row;
+    assert_eq!(row("\x1b[4;1H\x1b[9A"), 2);
+    assert_eq!(row("\x1b[4;1H\x1b[9B"), 5);
+    assert_eq!(row("\x1b[3;1H\x1b[A"), 2, "first row of the region");
+    assert_eq!(row("\x1b[6;1H\x1b[B"), 5, "last row of the region");
+    assert_eq!(row("\x1b[2;1H\x1b[9A"), 0);
+    assert_eq!(row("\x1b[7;1H\x1b[9B"), 9);
+    // Below the region a line feed stops at the last row without scrolling.
+    let term = fed(10, 4, "a\x1b[1;2r\x1b[4;1Hb\n\n");
+    assert_eq!(term.cursor().row, 3);
+    assert_eq!(term.screen_text(), "a\n\n\nb");
+}
+
+#[test]
+fn modes_can_be_queried() {
+    for mode in [
+        "4", "20", "?1", "?6", "?7", "?25", "?47", "?1000", "?1002", "?1003", "?1004", "?1006",
+        "?1007", "?1047", "?1049", "?2004", "?2026",
+    ] {
+        for (last, value) in [('h', 1), ('l', 2)] {
+            let mut term = fed(10, 3, &format!("\x1b[{mode}{last}\x1b[{mode}$p"));
+            let reply = String::from_utf8(term.take_replies()).unwrap();
+            assert_eq!(reply, format!("\x1b[{mode};{value}$y"), "{mode}{last}");
+        }
+    }
+    let mut term = fed(10, 3, "\x1b[?1002h\x1b[?1003$p\x1b[?9999$p");
+    assert_eq!(term.take_replies(), b"\x1b[?1003;2$y\x1b[?9999;0$y");
+}
+
+#[test]
+fn identification_and_status() {
+    for (request, reply) in [
+        ("\x1b[c", "\x1b[?62;22c"),
+        ("\x1b[0c", "\x1b[?62;22c"),
+        ("\x1b[1c", ""),
+        ("\x1bZ", "\x1b[?62;22c"),
+        ("\x1b[>c", "\x1b[>0;100;0c"),
+        ("\x1b[>1c", ""),
+        ("\x1b[5n", "\x1b[0n"),
+        ("\x1b[?5n", ""),
+        ("\x1b[2;3H\x1b[6n", "\x1b[2;3R"),
+        ("\x1b[2;3H\x1b[?6n", "\x1b[?2;3R"),
+        ("\x1b[18t", "\x1b[8;5;20t"),
+        ("\x1b[19t", ""),
+        (
+            "\x1b[>q",
+            concat!("\x1bP>|KRT ", env!("CARGO_PKG_VERSION"), "\x1b\\"),
+        ),
+        ("\x1b]10;?\x07", "\x1b]10;rgb:ffff/ffff/ffff\x07"),
+        ("\x1b]11;?\x07", "\x1b]11;rgb:0000/0000/0000\x07"),
+        ("\x1b]12;?\x07", "\x1b]12;rgb:ffff/ffff/ffff\x07"),
+        ("\x1b]10;red\x07", ""),
+        ("\x1b]11;red\x07", ""),
+        ("\x1b]12;red\x07", ""),
+    ] {
+        let mut term = Terminal::new(Size::new(20, 5), 0, WHITE_ON_BLACK);
+        term.feed(request.as_bytes());
+        let got = String::from_utf8(term.take_replies()).unwrap();
+        // Either terminator is valid.
+        assert_eq!(
+            got.replace("\x1b\\", "\x07"),
+            reply.replace("\x1b\\", "\x07"),
+            "{request:?}"
+        );
+    }
+}
+
+const WHITE_ON_BLACK: ReportedColors = ReportedColors {
+    foreground: [255; 3],
+    background: [0; 3],
+};
+
+#[test]
+fn tab_stops_after_growing() {
+    let mut term = term(10, 2);
+    term.resize(Size::new(40, 2));
+    for col in [8, 16, 24, 32, 39, 39] {
+        term.feed(b"\t");
+        assert_eq!(term.cursor().col, col);
     }
 }
