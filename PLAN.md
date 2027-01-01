@@ -1,0 +1,145 @@
+# KRT plan
+
+Kinescope Retro Terminal: a GPU terminal for everyday use that looks like an old CRT.
+Old glass, fast shell.
+
+## Requirements
+
+- Linux on Wayland and X11. Platform-specific code stays in few places so Windows and
+  macOS can follow, but nothing is built for them now.
+- Pure Rust, no `unsafe` in this repository, light: one process, one static-ish binary,
+  no async runtime. System libraries loaded at runtime (Wayland, X11, xkbcommon, Vulkan)
+  are unavoidable.
+- Own escape-sequence parser, grid, scrollback and key encoding.
+- vim, tmux, htop and fish are usable. Truecolor, wide characters, scrollback with
+  reflow, selection, clipboard, mouse reporting, bracketed paste.
+- Chinese and Japanese display and input through the system input method, with preedit
+  shown at the cursor.
+- CRT effects, each adjustable and removable: curvature, scanlines, glow, persistence,
+  vignette, noise, flicker.
+- Monochrome phosphor mode (amber `#FFB000` by default, green `#33FF66`, or any colour)
+  and full-colour mode.
+- No redraw while nothing changes. Noise and flicker are off by default.
+- TOML configuration. Skippable power-on banner drawn by KRT, never sent through the PTY.
+- Development and checks run in podman. `flake.nix` packages the program for Nix.
+
+## Not in this version
+
+Tabs, splits, Windows/macOS builds, ligatures and complex-script shaping, image
+protocols, plugins, a settings window, the kitty keyboard protocol, colour emoji
+(emoji are drawn in the text colour), SGR blink (drawn steady), audible bell.
+
+## Acceptance examples (never change these)
+
+All live in `tests/acceptance.rs`.
+
+| # | Input | Expected | Slice |
+|---|---|---|---|
+| 1 | Feed `\x1b[31mKRT\x1b[0m` to an 80x24 terminal | First three cells are `KRT` with the red colour attribute; cursor at row 0, column 3 | 1 |
+| 2 | Run `sh -c 'stty size'` in a 100x30 terminal | Screen shows `30 100` | 1 |
+| 3 | Render off-screen with every effect off; then with glow on | Off: identical, pixel for pixel, to the plain text render. Glow: background pixels around glyphs become brighter | 7 |
+| 4 | Invalid UTF-8 and truncated escape sequences | No crash, invalid bytes become U+FFFD, following text is normal | 1 |
+| 5 | `--config` names a file with a syntax error | Non-zero exit; the message has the file name and line number | 2 |
+| 6 | The requested shell does not exist | Non-zero exit with a readable message, no empty window | 2, 4 |
+| 7 | Feed `中文かな` | Uses 8 columns, cursor at column 8 | 1 |
+| 8 | Input method preedit `ni`, then commit `你` | The PTY receives exactly `E4 BD A0` | 5 |
+| 9 | Feed `\x1b[=5u` | No visible character | 1 |
+| 10 | Animated effects off and persistence faded out | No further redraw is requested | 7 |
+
+Examples not yet implemented are added by their slice; before completion all ten must be
+enabled and pass.
+
+## Modules
+
+One package: library `krt` plus a thin binary.
+
+| Module | Responsibility | IO |
+|---|---|---|
+| `vt` | `Parser`: bytes → `Action` (print, control, CSI, ESC, OSC). Bounded buffers | no |
+| `term` | `Terminal`: applies actions to grids, modes, scrollback, tab stops, selection; collects replies and events | no |
+| `input` | `Key`/`Modifiers` → bytes, mouse → bytes, paste framing, IME state | no |
+| `config` | TOML → validated `Config` | file read at the edge |
+| `cli` | Argument parsing | no |
+| `theme` | `Color` attribute → RGB, phosphor mapping | no |
+| `geometry` | Cell/pixel layout, curvature mapping and its inverse | no |
+| `frame` | Decides when the next frame is due | no |
+| `pty` | Spawns the child; reader, writer and waiter threads | yes |
+| `font` | Font lookup, fallback, glyph rasterization | yes |
+| `render` | Scene (instances from a `Terminal`), atlas, GPU passes, WGSL | yes |
+| `clipboard` | Clipboard thread | yes |
+| `app` | winit event loop that connects everything | yes |
+
+### Core types
+
+- `Size { cols, rows }`, at least 2x1 so wide characters fit, built by a clamping constructor.
+- `Color::{Default, Indexed(u8), Rgb(u8, u8, u8)}`; `Cell { c, fg, bg, flags, marks }`.
+  The cell after a wide character carries `WIDE_SPACER`.
+- `Row { cells, wrapped }`; `wrapped` drives reflow and copying.
+- `Level(f32)`: effect strength, always within `0..=1`.
+- `Wake::{Idle, At(Instant), Now}`: when the next frame is needed.
+
+### Data flow and limits
+
+- PTY reader thread → bounded channel → UI thread: parser → terminal → scene → GPU.
+  One pending wakeup at a time. Each loop turn parses at most a fixed time budget, then
+  handles input and drawing, so a flood of output cannot starve Ctrl+C.
+- UI thread → byte-capped pending queue → bounded channel → PTY writer thread. A paste
+  that does not fit is refused as a whole and logged; replies that do not fit are dropped.
+- A waiter thread reports child exit. Output is then drained until EOF or a short
+  deadline, because a background process may keep the PTY open. On close the receiver is
+  dropped and the child is hung up; threads are never joined without a limit.
+- The clipboard lives on its own thread; a hung clipboard owner cannot block the UI.
+- System fonts are scanned on a background thread; affected glyphs appear when it is done.
+- Limits: combining marks per cell, OSC size, title length, repeat counts (clamped to the
+  screen), reply buffer, scrollback lines.
+
+### Terminal compatibility
+
+`TERM=xterm-256color`, `COLORTERM=truecolor`. Required: DA1/DA2, DSR/CPR, DECRQM,
+XTVERSION, OSC 0/2 titles, OSC 4/10/11 queries, OSC 52 write, alternate screen
+(47/1047/1049), scroll regions, origin and insert mode, tab stops, DEC line drawing,
+background-colour erase, REP, DECSCUSR, application cursor keys, focus events,
+mouse 1000/1002/1003 with SGR 1006, bracketed paste, synchronized output 2026 (with a
+timeout). Titles are stripped of controls and never reported back. Pasted text is
+stripped of ESC and other controls except tab and newline. The cursor never blinks.
+
+### Render passes
+
+Textures are 8-bit sRGB (16-bit float for the afterglow), so blending and filtering happen in linear light.
+
+1. Text: backgrounds, glyphs, cursor, decorations.
+2. Persistence (if enabled): `max(text, previous * decay - floor)`, ping-pong textures.
+   The old image counts as lit until the moment it changes. The last frame of a fade
+   clears the history, so nothing can stay behind.
+3. Glow (if enabled): downsample, horizontal blur, vertical blur.
+4. Composite: curvature, glow, scanlines, vignette, noise, flicker. With all effects off
+   it copies texels exactly (example 3 compares against the text pass on its own).
+
+Frames are drawn only on `RedrawRequested`; occluded, outdated, lost and timed-out
+surfaces are handled. Atlas full → clear and refill. A lost GPU is opened again. Monochrome mode guarantees a minimum
+foreground/background contrast.
+
+## Errors
+
+Each IO module has a `thiserror` enum (`ConfigError`, `PtyError`, `FontError`,
+`RenderError`). The binary uses `anyhow` for context. Configuration errors and a shell
+that cannot start are detected before a window is created. Malformed terminal output is
+never an error. Exit status: 0 normally, 1 on failure, 2 for bad arguments.
+
+## Slices
+
+CI, lints and the pre-commit hook exist from the first commit.
+
+- [x] 1. **Terminal core and PTY.** `vt`, `term`, `pty`. Examples 1, 2, 4, 7, 9. Runnable
+  end to end as `cargo run --example headless -- CMD`, which prints the final screen.
+- [x] 2. **CLI and configuration.** Examples 5, 6.
+- [x] 3. **Text rendering.** `theme`, `geometry`, `font`, text pass, tested off-screen.
+- [x] 4. **Window.** `app`, keyboard, resize, shutdown. Smoke test under headless sway;
+  example 6 is checked again with the real program.
+- [x] 5. **Input method.** IME with preedit. Example 8, through a raw-mode PTY.
+- [x] 6. **Mouse, selection, clipboard, scrollback navigation.**
+- [x] 7. **CRT effects and frame scheduling.** Examples 3, 10; idle frames are also
+  counted in the real program under sway.
+- [x] 8. **Polish.** Banner, font zoom, scale changes, README, icon, desktop entry.
+- [ ] 9. **Packaging and release review.** `flake.nix` with the runtime libraries wrapped
+  and a launch test; full codebase review; audit, machete, mutants; measurements.

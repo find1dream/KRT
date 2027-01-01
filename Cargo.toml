@@ -1,0 +1,47 @@
+[package]
+name = "krt"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Kinescope Retro Terminal: a retro CRT terminal with warm phosphor"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+bytemuck = { version = "1", features = ["derive"] }
+fontdb = { version = "0.24", default-features = false, features = ["fs", "memmap", "fontconfig"] }
+lexopt = "0.3"
+portable-pty = "0.9"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
+thiserror = "2"
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
+unicode-normalization = "0.1"
+unicode-width = "0.2"
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes_without_reason = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

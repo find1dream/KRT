@@ -1,0 +1,66 @@
+#!/bin/sh
+# Runs the real program on a virtual X server.
+# Usage: scripts/dev scripts/gui-smoke-x11 [OUTPUT_DIRECTORY]
+set -eu
+export LC_ALL=C.UTF-8
+out=${1:-/tmp/krt-smoke-x11}
+mkdir -p "$out"
+cargo build --quiet
+krt=${CARGO_TARGET_DIR:-target}/debug/krt
+unset WAYLAND_DISPLAY
+export DISPLAY=:9
+Xvfb :9 -screen 0 1200x900x24 -noreset > "$out/xvfb.log" 2>&1 &
+xvfb=$!
+pid=
+trap 'kill $pid $xvfb 2>/dev/null || true' EXIT
+sleep 1
+
+failed=0
+# check NAME LAYOUT KEYS COMMAND: runs COMMAND, presses KEYS and expects the program to end.
+check() {
+    setxkbmap "$2"
+    KRT_LOG=krt=debug "$krt" -e sh -c "$4" > "$out/$1.log" 2>&1 &
+    pid=$!
+    sleep 3
+    xdotool windowfocus "$(xdotool search --class krt | tail -n 1)"
+    sleep 0.5
+    import -window root "$out/$1.png"
+    lit=$(convert "$out/$1.png" -threshold 30% -format '%[fx:int(mean*w*h)]' info:)
+    [ "$lit" -gt 50 ] || { echo "FAILED: $1: nothing on screen"; failed=1; }
+    xdotool key "$3"
+    for _ in $(seq 30); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+    if kill -0 $pid 2>/dev/null; then
+        echo "FAILED: $1: ignored $3"
+        failed=1
+        kill -9 $pid
+    elif ! wait $pid; then
+        echo "FAILED: $1: non-zero exit status"
+        failed=1
+    fi
+}
+check idle us ctrl+c 'echo hello; cat'
+check flood us ctrl+c 'yes hello'
+# Key code 54 is the C key, which types a Cyrillic letter here.
+check russian ru ctrl+54 'echo hello; cat'
+
+# A button released after the focus moved elsewhere is still reported.
+setxkbmap us
+"$krt" -e sleep 30 > /dev/null 2>&1 &
+other=$!
+sleep 2
+other_window=$(xdotool search --class krt | tail -n 1)
+"$krt" -e sh -c 'stty raw -echo; printf "\033[?1002h\033[?1006h"; exec cat > /tmp/mouse' > "$out/mouse.log" 2>&1 &
+pid=$!
+sleep 3
+window=$(xdotool search --class krt | grep -v "^$other_window\$" | tail -n 1)
+xdotool windowfocus "$window" mousemove 200 200 mousedown 1
+sleep 0.5
+xdotool windowfocus "$other_window"
+sleep 0.5
+xdotool mouseup 1
+sleep 0.5
+grep -q '<0;[0-9;]*m' /tmp/mouse || { echo "FAILED: the release after a focus change is lost: $(cat -v /tmp/mouse)"; failed=1; }
+kill $pid $other
+
+[ $failed = 0 ] && echo "x11 smoke test passed"
+exit $failed

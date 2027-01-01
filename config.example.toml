@@ -1,0 +1,40 @@
+# KRT configuration. Copy to ~/.config/krt/config.toml and keep what you want to change;
+# the values shown are the defaults.
+
+# Program and arguments to run instead of your shell, e.g. ["fish", "-l"].
+shell = []
+# Lines kept above the screen.
+scrollback = 10000
+# Power-on banner; any key skips it.
+banner = true
+
+[window]
+columns = 100
+rows = 30
+
+[font]
+# Installed font family. Without it the bundled IBM 3270 font is used.
+# family = "JetBrains Mono"
+size = 20
+# Families to try first for characters the main font lacks. Chinese and Japanese share
+# characters that look different; by default the locale decides.
+# fallback = ["Noto Sans CJK JP"]
+fallback = []
+
+[screen]
+# "mono": one phosphor colour, program colours become brightness.
+# "color": program colours are kept.
+mode = "mono"
+# "amber", "green", "white" or a colour like "#ffb000".
+phosphor = "amber"
+
+# Strength of each effect from 0 (off) to 1.
+[effects]
+curvature = 0.3
+scanlines = 0.35
+glow = 0.5
+persistence = 0.3
+vignette = 0.3
+# These two are animated and redraw the screen all the time.
+noise = 0
+flicker = 0

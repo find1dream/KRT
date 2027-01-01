@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run a command inside the development container.
+# Usage: scripts/dev cargo test
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+image=localhost/krt-dev
+# Every checkout is mounted at the same path, so each needs its own build directory.
+target=krt-target-$(printf %s "$root" | cksum | cut -d" " -f1)
+if ! podman image exists "$image"; then
+    podman build -t "$image" -f "$root/Containerfile" "$root"
+fi
+exec podman run --rm --init \
+    --security-opt label=disable \
+    -v "$root:/work" \
+    -v krt-cargo:/usr/local/cargo/registry \
+    -v "$target:/target" \
+    ${KRT_DEV_ARGS:-} "$image" "$@"

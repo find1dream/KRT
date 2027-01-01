@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KRT
+GenericName=Terminal
+Comment=A retro CRT terminal with warm phosphor
+Exec=krt
+Icon=krt
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=shell;prompt;command;commandline;retro;crt;
+StartupWMClass=krt

@@ -1,0 +1,6 @@
+#!/bin/sh
+# The mandatory checks. Runs inside the container (see scripts/dev).
+set -eu
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features

@@ -1,0 +1,958 @@
+//! The window: connects the window system, the session and the renderer.
+
+use std::ffi::OsString;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use tracing::{debug, error, info, warn};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{self, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::wayland::WindowAttributesExtWayland;
+use winit::window::{Window, WindowId};
+
+use crate::banner::{self, Banner};
+use crate::clipboard::{self, Board, Clipboard};
+use crate::config::{Config, FontSize};
+use crate::font::{FontError, Fonts};
+use crate::frame::{FrameClock, Wake};
+use crate::geometry::{Curvature, Layout};
+use crate::input::ime::Composer;
+use crate::input::keyboard::{Key, Shortcut, Special, latin_key};
+use crate::input::{Modifiers, mouse, paste};
+use crate::pty::{Command, PtyError};
+use crate::render::{self, Glyphs, Gpu, Moment, Overlay, RenderError, Renderer, Scene};
+use crate::session::{Progress, Session};
+use crate::term::{Anchor, Event, MouseMode, Point, SelectionKind, Size};
+use crate::theme::Theme;
+
+/// Time for program output per turn of the event loop, so that input is never starved.
+const OUTPUT_BUDGET: Duration = Duration::from_millis(8);
+/// A program that does not finish a synchronized update in this time is ignored.
+const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+/// Least time between opening the GPU and opening it again, in case it keeps failing.
+const GPU_INTERVAL: Duration = Duration::from_secs(2);
+/// Time between attempts to draw to a window that cannot be drawn to.
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const ZOOM_STEP: f32 = 2.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error(transparent)]
+    Pty(#[from] PtyError),
+    #[error(transparent)]
+    Font(#[from] FontError),
+    #[error(transparent)]
+    Render(#[from] RenderError),
+    #[error("cannot start the clipboard thread")]
+    Clipboard(#[source] std::io::Error),
+    #[error("cannot connect to a Wayland or X11 display")]
+    EventLoop(#[from] winit::error::EventLoopError),
+    #[error("cannot create a window")]
+    Window(#[from] winit::error::OsError),
+}
+
+/// Messages from other threads.
+#[derive(Debug)]
+enum Message {
+    /// The program wrote something or exited.
+    Output,
+    /// Glyphs from system fonts are ready.
+    Glyphs,
+    Paste(String),
+    /// The connection to the GPU with this number does not work any more.
+    GpuLost(u64),
+}
+
+/// Sends messages to the event loop, which is created after the threads are started.
+#[derive(Debug, Clone, Default)]
+struct Mailbox(Arc<OnceLock<EventLoopProxy<Message>>>);
+
+impl Mailbox {
+    fn send(&self, message: Message) {
+        // Messages before the event loop exists are not lost: everything is polled once
+        // when the window appears. Afterwards this only fails while shutting down.
+        if let Some(proxy) = self.0.get() {
+            let _ = proxy.send_event(message);
+        }
+    }
+}
+
+/// Runs the terminal until the program exits or the window is closed.
+pub fn run(config: Config, mut command: Command) -> Result<(), AppError> {
+    // Someone who runs a specific command wants to see that.
+    let with_banner = config.banner && command.argv.is_empty();
+    if command.argv.is_empty() {
+        command.argv = config.shell.iter().map(OsString::from).collect();
+    }
+    let theme = Theme::new(&config.screen);
+    let mailbox = Mailbox::default();
+
+    // Everything that can fail because of the configuration comes before the window.
+    let notify = mailbox.clone();
+    let fonts = Fonts::new(&config.font, config.font.size.get(), move || {
+        notify.send(Message::Glyphs);
+    })?;
+    let size = Size::new(
+        usize::from(config.window.columns),
+        usize::from(config.window.rows),
+    );
+    let notify = mailbox.clone();
+    let session = Session::spawn(
+        &command,
+        size,
+        config.scrollback.get(),
+        theme.reported_colors(),
+        move || notify.send(Message::Output),
+    )?;
+    let deliver = mailbox.clone();
+    let clipboard = Clipboard::start(move |text| deliver.send(Message::Paste(text)))
+        .map_err(AppError::Clipboard)?;
+
+    let event_loop = EventLoop::<Message>::with_user_event().build()?;
+    // The cell was just created, so this cannot fail.
+    let _ = mailbox.0.set(event_loop.create_proxy());
+
+    let mut app = App {
+        clock: FrameClock::new(&config.effects),
+        curvature: Curvature::new(config.effects.curvature),
+        font_size: config.font.size,
+        config,
+        theme,
+        session,
+        glyphs: Glyphs::new(fonts),
+        clipboard,
+        mailbox,
+        composer: Composer::default(),
+        modifiers: Modifiers::default(),
+        pointer: Pointer::default(),
+        focused: false,
+        sync_since: None,
+        view: None,
+        gpu_number: 0,
+        gpu_opened: Instant::now(),
+        gpu_lost: false,
+        rescaled: false,
+        failure: None,
+        // Covers everything that happened before the event loop existed.
+        output_waiting: true,
+        banner: if with_banner {
+            Banner::start(Instant::now())
+        } else {
+            Banner::off()
+        },
+        started: Instant::now(),
+    };
+    event_loop.run_app(&mut app)?;
+    app.failure.map_or(Ok(()), Err)
+}
+
+/// Window and GPU state, created once the event loop runs.
+struct View {
+    window: Arc<Window>,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    renderer: Renderer,
+    layout: Layout,
+    visible: bool,
+    /// There was nothing to draw to; not tried again before this.
+    retry_at: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct Pointer {
+    /// Cell under the pointer and whether it is in the right half.
+    at: Point,
+    right_half: bool,
+    buttons: mouse::Buttons,
+    /// The user is selecting text.
+    selecting: bool,
+    last_click: Option<(Instant, Point, u8)>,
+    /// Wheel movement that did not make up a whole line yet.
+    wheel: mouse::Wheel,
+}
+
+struct App {
+    config: Config,
+    theme: Theme,
+    session: Session,
+    glyphs: Glyphs,
+    clipboard: Clipboard,
+    mailbox: Mailbox,
+    composer: Composer,
+    clock: FrameClock,
+    curvature: Curvature,
+    font_size: FontSize,
+    modifiers: Modifiers,
+    pointer: Pointer,
+    focused: bool,
+    /// When the program started the synchronized update in progress.
+    sync_since: Option<Instant>,
+    view: Option<View>,
+    /// Number of the current GPU connection.
+    gpu_number: u64,
+    gpu_opened: Instant,
+    /// The GPU has to be opened again.
+    gpu_lost: bool,
+    /// The scale of the monitor changed and the window did not get its new size yet.
+    rescaled: bool,
+    failure: Option<AppError>,
+    /// Output has to be processed before waiting for events again. Messages only set this:
+    /// winit handles all messages before any input, so work done there could block input.
+    output_waiting: bool,
+    banner: Banner,
+    started: Instant,
+}
+
+impl App {
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<View, AppError> {
+        let start = Instant::now();
+        // The scale of the monitor is not known yet.
+        let (width, height) = self.wanted_surface(1.0).into();
+        let attributes = Window::default_attributes()
+            .with_title("KRT")
+            .with_name("krt", "krt")
+            .with_inner_size(LogicalSize::<u32>::new(width, height));
+        let window = Arc::new(event_loop.create_window(attributes)?);
+        window.set_ime_allowed(true);
+        self.apply_scale(window.scale_factor());
+        // If this does not take effect at once, an event follows.
+        let _ = window.request_inner_size(self.wanted_surface(window.scale_factor()));
+        let view = self.connect(window)?;
+        info!(elapsed = ?start.elapsed(), "window ready");
+        Ok(view)
+    }
+
+    /// Opens the GPU and prepares everything for drawing to `window`.
+    fn connect(&mut self, window: Arc<Window>) -> Result<View, AppError> {
+        let instance = wgpu::Instance::new(render::instance_descriptor());
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(RenderError::from)?;
+        let gpu = Gpu::open(&instance, Some(&surface))?;
+        self.gpu_number += 1;
+        self.gpu_opened = Instant::now();
+        self.gpu_lost = false;
+        let (mailbox, number) = (self.mailbox.clone(), self.gpu_number);
+        gpu.on_loss(move || mailbox.send(Message::GpuLost(number)));
+
+        // Also empties the atlas, whose texture is new.
+        self.apply_scale(window.scale_factor());
+        let surface_config = surface_config(&surface, &gpu, window.inner_size())?;
+        surface.configure(&gpu.device, &surface_config);
+        let size = (surface_config.width, surface_config.height);
+        let view = View {
+            renderer: Renderer::new(
+                gpu.clone(),
+                surface_config.format,
+                size,
+                self.config.effects,
+            ),
+            layout: self.layout_for(size),
+            window,
+            surface,
+            surface_config,
+            gpu,
+            visible: true,
+            retry_at: None,
+            instance,
+        };
+        self.session.resize(view.layout.size);
+        Ok(view)
+    }
+
+    fn replace_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(view) = self.view.take() else {
+            return;
+        };
+        let window = Arc::clone(&view.window);
+        drop(view);
+        match self.connect(window) {
+            Ok(view) => {
+                self.view = Some(view);
+                self.clock.changed();
+                // Not through the event loop: it may wait for a frame that the old GPU never
+                // finished.
+                self.draw();
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    /// Size in pixels that fits the terminal.
+    fn wanted_surface(&self, scale: f64) -> PhysicalSize<u32> {
+        let cell = self.glyphs.metrics().cell;
+        let (width, height) = Layout::surface_for(self.session.terminal.size(), cell, cell.0);
+        // Window systems count in logical pixels; rounding to them must not cost a cell.
+        let slack = if scale.fract() == 0.0 && scale <= 1.0 {
+            0
+        } else {
+            scale.ceil() as u32
+        };
+        PhysicalSize::new(width + slack, height + slack)
+    }
+
+    fn layout_for(&self, surface: (u32, u32)) -> Layout {
+        let cell = self.glyphs.metrics().cell;
+        Layout::new(surface, cell, cell.0)
+    }
+
+    /// Rasterizes for the scale factor of the monitor.
+    fn apply_scale(&mut self, scale: f64) {
+        self.glyphs
+            .set_size((f64::from(self.font_size.get()) * scale) as f32);
+    }
+
+    /// Adapts everything to the current window and cell size.
+    fn relayout(&mut self) {
+        self.rescaled = false;
+        let Some(mut view) = self.view.take() else {
+            return;
+        };
+        let surface = (view.surface_config.width, view.surface_config.height);
+        view.layout = self.layout_for(surface);
+        view.renderer.resize(surface);
+        self.session.resize(view.layout.size);
+        self.view = Some(view);
+        self.clock.changed();
+    }
+
+    fn resized(&mut self, size: PhysicalSize<u32>) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        // Wayland has no zero sizes, but X11 reports them while minimizing.
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let limit = view.gpu.max_texture_size();
+        view.surface_config.width = size.width.min(limit);
+        view.surface_config.height = size.height.min(limit);
+        view.surface
+            .configure(&view.gpu.device, &view.surface_config);
+        self.relayout();
+    }
+
+    /// Processes program output. Returns false when the session is over.
+    fn process_output(&mut self) -> bool {
+        let progress = self.session.poll(Duration::ZERO, OUTPUT_BUDGET);
+        self.output_waiting = progress == Progress::More;
+        for event in self.session.terminal.take_events() {
+            match event {
+                Event::Title(title) => {
+                    if let Some(view) = &self.view {
+                        view.window
+                            .set_title(if title.is_empty() { "KRT" } else { &title });
+                    }
+                }
+                Event::SetClipboard(data) => match clipboard::decode_base64(&data) {
+                    Some(text) => self.clipboard.copy(Board::Clipboard, text),
+                    None => debug!("ignored a malformed clipboard request"),
+                },
+            }
+        }
+        progress != Progress::Ended
+    }
+
+    fn draw(&mut self) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        let now = Instant::now();
+        let moment = Moment {
+            // Wraps before f32 gets too coarse for 30 steps per second.
+            seconds: (now - self.started).as_secs_f64().rem_euclid(3600.0) as f32,
+            afterglow: self.clock.begin(now),
+        };
+        let (frame, suboptimal) = match view.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                view.surface
+                    .configure(&view.gpu.device, &view.surface_config);
+                self.clock.changed();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                warn!("the surface is lost, creating another one");
+                match view.instance.create_surface(Arc::clone(&view.window)) {
+                    Ok(surface) => {
+                        view.surface = surface;
+                        view.surface
+                            .configure(&view.gpu.device, &view.surface_config);
+                    }
+                    Err(error) => error!(%error, "cannot create a surface"),
+                }
+                self.clock.changed();
+                view.retry_at = Some(now + RETRY_INTERVAL);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {
+                debug!("no surface to draw to");
+                self.clock.changed();
+                view.retry_at = Some(now + RETRY_INTERVAL);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                // Also the case if the GPU is lost, which polling reports if it did not
+                // happen yet.
+                let _ = view.gpu.device.poll(wgpu::PollType::Poll);
+                debug!("cannot draw to the window");
+                self.clock.changed();
+                view.retry_at = Some(now + RETRY_INTERVAL);
+                return;
+            }
+        };
+        let overlay = Overlay {
+            focused: self.focused,
+            preedit: self.composer.preedit(),
+        };
+        let banner = self
+            .banner
+            .until()
+            .and_then(|_| banner::screen(view.layout.size, self.theme.reported_colors()));
+        let scene = Scene::build(
+            banner.as_ref().unwrap_or(&self.session.terminal),
+            overlay,
+            &self.theme,
+            &view.layout,
+            &mut self.glyphs,
+        );
+        let target = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        view.renderer
+            .draw(&scene, &mut self.glyphs, &moment, &target);
+        view.window.pre_present_notify();
+        view.gpu.queue.present(frame);
+        // Reports a GPU that was lost during this frame. Without that, the window system might
+        // never ask for another frame.
+        let _ = view.gpu.device.poll(wgpu::PollType::Poll);
+        if suboptimal {
+            view.surface
+                .configure(&view.gpu.device, &view.surface_config);
+        }
+
+        // Input methods show their candidates next to this.
+        let (x, y) = view.layout.cell_origin(self.session.terminal.cursor());
+        let (w, h) = (
+            view.surface_config.width as f32,
+            view.surface_config.height as f32,
+        );
+        let (x, y) = self.curvature.to_window((x as f32 / w, y as f32 / h));
+        let (cell_w, cell_h) = view.layout.cell;
+        view.window.set_ime_cursor_area(
+            PhysicalPosition::new(x * w, y * h),
+            PhysicalSize::new(cell_w, cell_h),
+        );
+    }
+
+    // ----- Keyboard ------------------------------------------------------------------
+
+    fn skip_banner(&mut self) {
+        if self.banner.dismiss() {
+            self.clock.changed();
+        }
+    }
+
+    fn key_pressed(&mut self, event: &KeyEvent) {
+        self.skip_banner();
+        if self.composer.is_composing() {
+            return;
+        }
+        let text;
+        let key = match &event.logical_key {
+            keyboard::Key::Named(named) => match special(*named) {
+                Some(special) => Key::Special(special),
+                None => match &event.text {
+                    Some(typed) => Key::Text(typed),
+                    None => return,
+                },
+            },
+            keyboard::Key::Character(character) => {
+                // The composed text is right unless Ctrl turned it into a control byte.
+                text = match &event.text {
+                    Some(typed) if !self.modifiers.ctrl => typed.to_string(),
+                    // Ctrl turned the text into a control byte or dropped it.
+                    _ => latin_key(character, us_character(event.physical_key)),
+                };
+                Key::Text(&text)
+            }
+            keyboard::Key::Dead(_) | keyboard::Key::Unidentified(_) => return,
+        };
+        let terminal = &self.session.terminal;
+        let alternate = terminal.on_alternate_screen();
+        if let Some(shortcut) = crate::input::keyboard::shortcut(key, self.modifiers, alternate) {
+            self.shortcut(shortcut);
+            return;
+        }
+        let bytes = crate::input::keyboard::encode(key, self.modifiers, terminal.modes());
+        self.type_bytes(bytes);
+    }
+
+    /// Sends user input and shows the cursor again if the view was scrolled back.
+    fn type_bytes(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.session.terminal.scroll_view(isize::MIN);
+        self.session.write(bytes);
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut) {
+        let page = self.session.terminal.size().rows() as isize;
+        let terminal = &mut self.session.terminal;
+        match shortcut {
+            Shortcut::Copy => {
+                if let Some(text) = terminal.selected_text() {
+                    self.clipboard.copy(Board::Clipboard, text);
+                }
+            }
+            Shortcut::Paste => self.clipboard.paste(Board::Clipboard),
+            Shortcut::PageUp => terminal.scroll_view(page),
+            Shortcut::PageDown => terminal.scroll_view(-page),
+            Shortcut::Top => terminal.scroll_view(isize::MAX),
+            Shortcut::Bottom => terminal.scroll_view(isize::MIN),
+            Shortcut::ZoomIn => self.zoom(self.font_size.adjusted(ZOOM_STEP)),
+            Shortcut::ZoomOut => self.zoom(self.font_size.adjusted(-ZOOM_STEP)),
+            Shortcut::ZoomReset => self.zoom(self.config.font.size),
+        }
+    }
+
+    fn zoom(&mut self, size: FontSize) {
+        self.font_size = size;
+        if let Some(view) = &self.view {
+            self.apply_scale(view.window.scale_factor());
+            self.relayout();
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let bracketed = self.session.terminal.modes().bracketed_paste;
+        self.type_bytes(paste::encode(text, bracketed));
+    }
+
+    fn compose(&mut self, event: Ime) {
+        match event {
+            Ime::Enabled => {}
+            Ime::Preedit(text, _) => {
+                if !text.is_empty() {
+                    self.skip_banner();
+                    // It is shown at the cursor.
+                    self.session.terminal.scroll_view(isize::MIN);
+                }
+                self.composer.set_preedit(text);
+            }
+            Ime::Commit(text) => {
+                self.skip_banner();
+                let bytes = self.composer.commit(&text);
+                self.type_bytes(bytes);
+            }
+            Ime::Disabled => self.composer.cancel(),
+        }
+        self.clock.changed();
+    }
+
+    // ----- Mouse ---------------------------------------------------------------------
+
+    /// Whether mouse events go to the program. Shift always selects text instead.
+    fn program_wants_mouse(&self) -> bool {
+        self.session.terminal.modes().mouse != MouseMode::Off && !self.modifiers.shift
+    }
+
+    fn report_mouse(&self, action: mouse::Action) {
+        let modes = self.session.terminal.modes();
+        if let Some(bytes) = mouse::encode(action, self.pointer.at, self.modifiers, modes) {
+            self.session.write(bytes);
+        }
+    }
+
+    fn anchor(&self) -> Anchor {
+        Anchor {
+            line: self.session.terminal.view_line(self.pointer.at.row),
+            col: self.pointer.at.col,
+            right_half: self.pointer.right_half,
+        }
+    }
+
+    fn pointer_moved(&mut self, position: PhysicalPosition<f64>) {
+        let Some(view) = &self.view else {
+            return;
+        };
+        let (w, h) = (
+            view.surface_config.width as f32,
+            view.surface_config.height as f32,
+        );
+        let (x, y) = self
+            .curvature
+            .to_picture((position.x as f32 / w, position.y as f32 / h));
+        let (at, right_half) = view.layout.cell_at(x * w, y * h);
+        let moved = at != self.pointer.at;
+        self.pointer.at = at;
+        self.pointer.right_half = right_half;
+        if self.pointer.selecting {
+            if y < 0.0 {
+                self.session.terminal.scroll_view(1);
+            } else if y > 1.0 {
+                self.session.terminal.scroll_view(-1);
+            }
+            let anchor = self.anchor();
+            self.session.terminal.extend_selection(anchor);
+        } else if moved {
+            let held = self.pointer.buttons.reported();
+            if held.is_some() || self.program_wants_mouse() {
+                self.report_mouse(mouse::Action::Move(held));
+            }
+        }
+    }
+
+    fn button(&mut self, state: ElementState, button: MouseButton) {
+        let button = match button {
+            MouseButton::Left => mouse::Button::Left,
+            MouseButton::Middle => mouse::Button::Middle,
+            MouseButton::Right => mouse::Button::Right,
+            _ => return,
+        };
+        if state == ElementState::Released {
+            if self.pointer.buttons.release(button) {
+                self.report_mouse(mouse::Action::Release(button));
+            } else if button == mouse::Button::Left
+                && std::mem::take(&mut self.pointer.selecting)
+                && let Some(text) = self.session.terminal.selected_text()
+            {
+                self.clipboard.copy(Board::Primary, text);
+            }
+            return;
+        }
+        let reported = self.program_wants_mouse();
+        self.pointer.buttons.press(button, reported);
+        match button {
+            _ if reported => self.report_mouse(mouse::Action::Press(button)),
+            mouse::Button::Left => self.start_selection(),
+            mouse::Button::Middle => self.clipboard.paste(Board::Primary),
+            mouse::Button::Right => {}
+        }
+    }
+
+    fn start_selection(&mut self) {
+        let now = Instant::now();
+        let clicks = match self.pointer.last_click {
+            Some((then, at, clicks)) if at == self.pointer.at && now - then < DOUBLE_CLICK => {
+                clicks % 3 + 1
+            }
+            _ => 1,
+        };
+        self.pointer.last_click = Some((now, self.pointer.at, clicks));
+        self.pointer.selecting = true;
+        let kind = match clicks {
+            1 => SelectionKind::Character,
+            2 => SelectionKind::Word,
+            _ => SelectionKind::Line,
+        };
+        let anchor = self.anchor();
+        self.session.terminal.select(kind, anchor);
+    }
+
+    fn wheel(&mut self, delta: MouseScrollDelta) {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y * mouse::WHEEL_LINES,
+            MouseScrollDelta::PixelDelta(position) => {
+                position.y as f32 / self.glyphs.metrics().cell.1 as f32
+            }
+        };
+        if self.program_wants_mouse() {
+            let notches = self.pointer.wheel.notches(lines);
+            let action = if notches > 0 {
+                mouse::Action::WheelUp
+            } else {
+                mouse::Action::WheelDown
+            };
+            for _ in 0..notches.unsigned_abs() {
+                self.report_mouse(action);
+            }
+            return;
+        }
+        let lines = self.pointer.wheel.lines(lines);
+        let modes = *self.session.terminal.modes();
+        if !self.session.terminal.on_alternate_screen() {
+            self.session.terminal.scroll_view(lines);
+        } else if modes.alternate_scroll && lines != 0 {
+            let keys = mouse::wheel_as_keys(lines > 0, lines.unsigned_abs(), &modes);
+            self.session.write(keys);
+        }
+    }
+
+    fn focus(&mut self, focused: bool) {
+        self.focused = focused;
+        self.clock.changed();
+        if !focused {
+            self.composer.cancel();
+        }
+        if self.session.terminal.modes().focus_events {
+            let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            self.session.write(report.to_vec());
+        }
+    }
+
+    /// Requests a frame if one is due and returns when to look again.
+    fn schedule(&mut self, now: Instant) -> Option<Instant> {
+        let terminal = &mut self.session.terminal;
+        if terminal.modes().synchronized {
+            let until = *self.sync_since.get_or_insert(now) + SYNC_TIMEOUT;
+            if now < until {
+                return Some(until);
+            }
+            debug!("synchronized update took too long");
+            terminal.end_synchronized();
+        }
+        self.sync_since = None;
+        if terminal.take_dirty() {
+            self.clock.changed();
+        }
+        let view = self.view.as_ref().filter(|view| view.visible)?;
+        if let Some(at) = view.retry_at.filter(|at| now < *at) {
+            return Some(at);
+        }
+        match self.clock.wake() {
+            Wake::Idle => None,
+            Wake::At(at) if now < at => Some(at),
+            Wake::At(_) | Wake::Now => {
+                view.window.request_redraw();
+                None
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<Message> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.view.is_some() {
+            return;
+        }
+        match self.open_window(event_loop) {
+            Ok(view) => {
+                self.view = Some(view);
+                if self.banner.dismiss() {
+                    // Its time starts when there is something to see.
+                    self.banner = Banner::start(Instant::now());
+                }
+                // In case the fonts were faster than the event loop.
+                self.mailbox.send(Message::Glyphs);
+            }
+            Err(error) => {
+                self.failure = Some(error);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, message: Message) {
+        match message {
+            Message::Output => self.output_waiting = true,
+            Message::Glyphs => {
+                if self.glyphs.receive() {
+                    self.clock.changed();
+                }
+            }
+            Message::Paste(text) => self.paste(&text),
+            Message::GpuLost(number) => {
+                // Giving up a connection may report it as lost once more.
+                self.gpu_lost |= number == self.gpu_number;
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::Resized(size) => self.resized(size),
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                self.apply_scale(scale_factor);
+                // Cells are whole pixels, so scaling the window would change their number.
+                // Fails for windows whose size is not ours to choose.
+                let _ = inner_size_writer.request_inner_size(self.wanted_surface(scale_factor));
+                // The new size usually follows at once. Until then the program should not
+                // see the new cells in the old window.
+                self.rescaled = true;
+            }
+            WindowEvent::Focused(focused) => self.focus(focused),
+            WindowEvent::Occluded(occluded) => {
+                if let Some(view) = &mut self.view {
+                    view.visible = !occluded;
+                    self.clock.changed();
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = convert_modifiers(modifiers.state());
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => self.key_pressed(&event),
+            WindowEvent::Ime(event) => self.compose(event),
+            WindowEvent::CursorMoved { position, .. } => self.pointer_moved(position),
+            WindowEvent::MouseInput { state, button, .. } => self.button(state, button),
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let drained = self.session.deadline();
+        let due = drained.is_some_and(|deadline| Instant::now() >= deadline);
+        if (self.output_waiting || due) && !self.process_output() {
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        if self.banner.expire(now) {
+            self.clock.changed();
+        }
+        if std::mem::take(&mut self.rescaled) {
+            self.relayout();
+        }
+        let gpu_due = self.gpu_lost.then(|| self.gpu_opened + GPU_INTERVAL);
+        if gpu_due.is_some_and(|due| now >= due) {
+            self.replace_gpu(event_loop);
+        }
+        let wakeups = [
+            gpu_due.filter(|due| now < *due),
+            self.schedule(now),
+            self.session.deadline(),
+            self.banner.until(),
+        ];
+        event_loop.set_control_flow(if self.output_waiting {
+            ControlFlow::Poll
+        } else {
+            let next = wakeups.into_iter().flatten().min();
+            next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        });
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // The surface must go before the connection to the display does.
+        if self.view.take().is_none() {
+            warn!("closing without a window");
+        }
+    }
+}
+
+fn surface_config(
+    surface: &wgpu::Surface<'_>,
+    gpu: &Gpu,
+    size: PhysicalSize<u32>,
+) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+    let limit = gpu.max_texture_size();
+    let config = surface
+        .get_default_config(
+            &gpu.adapter,
+            size.width.clamp(1, limit),
+            size.height.clamp(1, limit),
+        )
+        .ok_or(RenderError::NoFormat)?;
+    let format = surface
+        .get_capabilities(&gpu.adapter)
+        .formats
+        .into_iter()
+        .find(|format| format.remove_srgb_suffix() != *format)
+        .ok_or(RenderError::NoFormat)?;
+    Ok(wgpu::SurfaceConfiguration {
+        format,
+        present_mode: wgpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 1,
+        ..config
+    })
+}
+
+fn convert_modifiers(state: ModifiersState) -> Modifiers {
+    Modifiers {
+        shift: state.shift_key(),
+        alt: state.alt_key(),
+        ctrl: state.control_key(),
+    }
+}
+
+/// What a key types on a US keyboard, for keys that matter together with Ctrl.
+fn us_character(key: PhysicalKey) -> Option<char> {
+    let PhysicalKey::Code(code) = key else {
+        return None;
+    };
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        KeyCode::BracketLeft => '[',
+        KeyCode::BracketRight => ']',
+        KeyCode::Backslash => '\\',
+        KeyCode::Slash => '/',
+        _ => return None,
+    })
+}
+
+fn special(key: NamedKey) -> Option<Special> {
+    Some(match key {
+        NamedKey::Enter => Special::Enter,
+        NamedKey::Tab => Special::Tab,
+        NamedKey::Backspace => Special::Backspace,
+        NamedKey::Escape => Special::Escape,
+        NamedKey::ArrowUp => Special::Up,
+        NamedKey::ArrowDown => Special::Down,
+        NamedKey::ArrowRight => Special::Right,
+        NamedKey::ArrowLeft => Special::Left,
+        NamedKey::Home => Special::Home,
+        NamedKey::End => Special::End,
+        NamedKey::Insert => Special::Insert,
+        NamedKey::Delete => Special::Delete,
+        NamedKey::PageUp => Special::PageUp,
+        NamedKey::PageDown => Special::PageDown,
+        NamedKey::F1 => Special::Function(1),
+        NamedKey::F2 => Special::Function(2),
+        NamedKey::F3 => Special::Function(3),
+        NamedKey::F4 => Special::Function(4),
+        NamedKey::F5 => Special::Function(5),
+        NamedKey::F6 => Special::Function(6),
+        NamedKey::F7 => Special::Function(7),
+        NamedKey::F8 => Special::Function(8),
+        NamedKey::F9 => Special::Function(9),
+        NamedKey::F10 => Special::Function(10),
+        NamedKey::F11 => Special::Function(11),
+        NamedKey::F12 => Special::Function(12),
+        _ => return None,
+    })
+}

@@ -1,0 +1,313 @@
+//! Each CRT effect does what it says, drawn off-screen.
+
+use std::time::Duration;
+
+use krt::config::{Effects, FontConfig, Level, ScreenConfig};
+use krt::font::Fonts;
+use krt::frame::Afterglow;
+use krt::geometry::{Curvature, Layout};
+use krt::render::{Glyphs, Gpu, Image, Moment, Offscreen, Overlay, Renderer, Scene};
+use krt::term::{Size, Terminal};
+use krt::theme::Theme;
+
+fn level(value: f32) -> Level {
+    Level::try_from(value).expect("valid level")
+}
+
+struct Screen {
+    gpu: Gpu,
+    renderer: Renderer,
+    glyphs: Glyphs,
+    theme: Theme,
+    layout: Layout,
+    target: Offscreen,
+}
+
+impl Screen {
+    fn new(effects: Effects) -> Self {
+        let fonts = Fonts::new(&FontConfig::default(), 20.0, || {}).expect("bundled font");
+        let cell = fonts.metrics().cell;
+        let surface = Layout::surface_for(Size::new(20, 8), cell, cell.0);
+        let gpu = shared_gpu();
+        Self {
+            renderer: Renderer::new(gpu.clone(), Offscreen::FORMAT, surface, effects),
+            glyphs: Glyphs::new(fonts),
+            theme: Theme::new(&ScreenConfig::default()),
+            layout: Layout::new(surface, cell, cell.0),
+            target: Offscreen::new(&gpu, surface),
+            gpu,
+        }
+    }
+
+    fn draw(&mut self, text: &str, moment: &Moment) -> Image {
+        let mut terminal = Terminal::new(self.layout.size, 0, self.theme.reported_colors());
+        terminal.feed(b"\x1b[?25l");
+        terminal.feed(text.as_bytes());
+        let scene = Scene::build(
+            &terminal,
+            Overlay::default(),
+            &self.theme,
+            &self.layout,
+            &mut self.glyphs,
+        );
+        self.renderer
+            .draw(&scene, &mut self.glyphs, moment, &self.target.view);
+        self.target.read(&self.gpu).expect("readback")
+    }
+}
+
+fn draw(effects: Effects, text: &str) -> Image {
+    Screen::new(effects).draw(text, &Moment::default())
+}
+
+/// A screen filled with light.
+const FULL: &str = "\x1b[48;5;15m\x1b[2J";
+
+fn total(image: &Image) -> u64 {
+    image.rgba.iter().map(|value| u64::from(*value)).sum()
+}
+
+#[test]
+fn scanlines_alternate_on_whole_pixels() {
+    let image = draw(
+        Effects {
+            scanlines: level(1.0),
+            ..Effects::NONE
+        },
+        FULL,
+    );
+    let middle = image.width / 2;
+    let column: Vec<u8> = (image.height / 4..image.height * 3 / 4)
+        .map(|y| image.pixel(middle, y)[0])
+        .collect();
+    let (dark, bright) = (column.iter().min().unwrap(), column.iter().max().unwrap());
+    assert!(bright - dark > 40, "{dark} {bright}");
+    // Every row of pixels is uniform, so text stays sharp.
+    for y in image.height / 4..image.height * 3 / 4 {
+        assert_eq!(image.pixel(middle, y), image.pixel(middle + 1, y));
+    }
+    // A regular pattern of whole pixels: the same brightness returns after each period.
+    let period = (1..8).find(|n| (0..column.len() - n).all(|i| column[i] == column[i + n]));
+    assert!(period.is_some_and(|period| period >= 2), "{column:?}");
+}
+
+#[test]
+fn vignette_darkens_corners_only() {
+    let image = draw(
+        Effects {
+            vignette: level(1.0),
+            ..Effects::NONE
+        },
+        FULL,
+    );
+    let plain = draw(Effects::NONE, FULL);
+    let centre = (image.width / 2, image.height / 2);
+    let corner = (12, 12);
+    assert!(image.pixel(centre.0, centre.1)[0].abs_diff(plain.pixel(centre.0, centre.1)[0]) <= 2);
+    assert!(image.pixel(corner.0, corner.1)[0] < plain.pixel(corner.0, corner.1)[0] - 30);
+}
+
+#[test]
+fn curvature_matches_the_mouse_mapping() {
+    let strength = level(1.0);
+    // One bright cell near a corner.
+    let image = draw(
+        Effects {
+            curvature: strength,
+            ..Effects::NONE
+        },
+        "\x1b[2;3H\x1b[48;5;15m \x1b[0m",
+    );
+    let screen = Screen::new(Effects::NONE);
+    let (w, h) = (image.width as f32, image.height as f32);
+    let curvature = Curvature::new(strength);
+    let mut lit = 0;
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let (px, py) = curvature.to_picture(((x as f32 + 0.5) / w, (y as f32 + 0.5) / h));
+            let brightness = image.pixel(x, y)[0];
+            let (at, _) = screen.layout.cell_at(px * w, py * h);
+            if brightness > 200 {
+                lit += 1;
+                assert_eq!((at.row, at.col), (1, 2), "pixel {x},{y}");
+            }
+        }
+    }
+    assert!(lit > 50);
+    // The corners of the window show the bezel, not the picture.
+    let full = draw(
+        Effects {
+            curvature: strength,
+            ..Effects::NONE
+        },
+        FULL,
+    );
+    assert!(full.pixel(0, 0)[0] < 60);
+    // The middle of the upper edge stays in place; cells start behind the margin.
+    let margin = screen.layout.origin.1;
+    assert!(full.pixel(image.width / 2, margin + 2)[0] > 100);
+}
+
+#[test]
+fn persistence_fades_and_ends_exactly() {
+    let effects = Effects {
+        persistence: level(1.0),
+        ..Effects::NONE
+    };
+    let mut screen = Screen::new(effects);
+    let fade = |ms| Moment {
+        afterglow: Afterglow::Fade(Duration::from_millis(ms)),
+        ..Moment::default()
+    };
+    let text = screen.draw("\x1b[1mKRT", &Moment::default());
+    let fresh = screen.draw("", &fade(0));
+    assert!(
+        total(&fresh) * 10 > total(&text) * 9,
+        "old text stays lit at first"
+    );
+    let mut previous = total(&fresh);
+    for _ in 0..5 {
+        let now = total(&screen.draw("", &fade(50)));
+        assert!(now < previous, "{now} {previous}");
+        previous = now;
+    }
+    let empty = draw(Effects::NONE, "");
+    let cleared = screen.draw("", &Moment::default());
+    assert!(cleared == empty, "a ghost remains");
+    // And the history is really gone.
+    assert!(screen.draw("", &fade(0)) == empty);
+}
+
+#[test]
+fn fading_does_not_depend_on_the_frame_rate() {
+    let effects = Effects {
+        persistence: level(1.0),
+        ..Effects::NONE
+    };
+    let after = |steps: u64| {
+        let mut screen = Screen::new(effects);
+        screen.draw(FULL, &Moment::default());
+        let moment = Moment {
+            afterglow: Afterglow::Fade(Duration::from_millis(200 / steps)),
+            ..Moment::default()
+        };
+        let mut image = None;
+        for _ in 0..steps {
+            image = Some(screen.draw("", &moment));
+        }
+        let image = image.expect("at least one step");
+        image.pixel(image.width / 2, image.height / 2)[0]
+    };
+    let (coarse, fine) = (after(4), after(20));
+    assert!(coarse.abs_diff(fine) <= 12, "{coarse} {fine}");
+    assert!(coarse > 20 && coarse < 230);
+}
+
+#[test]
+fn fading_works_at_high_refresh_rates() {
+    let effects = Effects {
+        persistence: level(1.0),
+        ..Effects::NONE
+    };
+    for rate in [60, 144, 240, 480] {
+        let mut screen = Screen::new(effects);
+        screen.draw(FULL, &Moment::default());
+        let moment = Moment {
+            afterglow: Afterglow::Fade(Duration::from_secs(1) / rate),
+            ..Moment::default()
+        };
+        let mut image = None;
+        for _ in 0..rate {
+            image = Some(screen.draw("", &moment));
+        }
+        let image = image.expect("at least one frame");
+        let left = image.pixel(image.width / 2, image.height / 2)[0];
+        assert!(left < 25, "{left} left at {rate} Hz");
+    }
+}
+
+#[test]
+fn animated_effects_change_over_time_and_others_do_not() {
+    let at = |seconds| Moment {
+        seconds,
+        ..Moment::default()
+    };
+    for (effects, animated) in [
+        (
+            Effects {
+                noise: level(1.0),
+                ..Effects::NONE
+            },
+            true,
+        ),
+        (
+            Effects {
+                flicker: level(1.0),
+                ..Effects::NONE
+            },
+            true,
+        ),
+        (
+            Effects {
+                curvature: level(1.0),
+                scanlines: level(1.0),
+                glow: level(1.0),
+                vignette: level(1.0),
+                ..Effects::NONE
+            },
+            false,
+        ),
+    ] {
+        let mut screen = Screen::new(effects);
+        let first = screen.draw(FULL, &at(0.1));
+        let second = screen.draw(FULL, &at(0.35));
+        assert_eq!(first != second, animated, "{effects:?}");
+    }
+}
+
+#[test]
+fn resizing_keeps_working() {
+    let mut screen = Screen::new(Effects::default());
+    screen.draw("x", &Moment::default());
+    for size in [(1, 1), (300, 200), (641, 399)] {
+        screen.renderer.resize(size);
+        screen.target = Offscreen::new(&screen.gpu, size);
+        screen.layout = Layout::new(size, screen.layout.cell, 4);
+        let image = screen.draw("x", &Moment::default());
+        assert_eq!((image.width, image.height), size);
+    }
+}
+
+#[test]
+fn glow_is_smooth_at_large_sizes() {
+    // Brightness next to a thin line must only fall, also on high-resolution monitors.
+    let fonts = Fonts::new(&FontConfig::default(), 40.0, || {}).expect("bundled font");
+    let cell = fonts.metrics().cell;
+    let surface = Layout::surface_for(Size::new(20, 8), cell, cell.0);
+    let mut screen = Screen::new(Effects {
+        glow: level(1.0),
+        ..Effects::NONE
+    });
+    screen.glyphs = Glyphs::new(fonts);
+    screen.layout = Layout::new(surface, cell, cell.0);
+    screen.renderer.resize(surface);
+    screen.target = Offscreen::new(&screen.gpu, surface);
+    let image = screen.draw("\x1b[4;5H│\x1b[3;5H│\x1b[5;5H│", &Moment::default());
+    let (x, y) = (
+        screen.layout.origin.0 + 5 * cell.0,
+        screen.layout.origin.1 + 3 * cell.1,
+    );
+    let row: Vec<u8> = (x..x + 2 * cell.0)
+        .map(|x| image.pixel(x, y + cell.1 / 2)[0])
+        .collect();
+    assert!(row[0] > 20, "{row:?}");
+    assert!(row.windows(2).all(|pair| pair[1] <= pair[0] + 1), "{row:?}");
+}
+
+/// One connection for all tests: the Vulkan loader crashes now and then when several threads
+/// create and destroy instances at the same time.
+fn shared_gpu() -> Gpu {
+    static GPU: std::sync::OnceLock<Gpu> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| Gpu::headless().expect("a Vulkan driver"))
+        .clone()
+}

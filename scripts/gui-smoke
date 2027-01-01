@@ -1,0 +1,104 @@
+#!/bin/sh
+# Runs the real program in a headless Wayland session and checks what it does.
+# Usage: scripts/dev scripts/gui-smoke [OUTPUT_DIRECTORY]
+set -eu
+export LC_ALL=C.UTF-8
+out=${1:-/tmp/krt-smoke}
+mkdir -p "$out"
+cargo build --quiet
+krt=${CARGO_TARGET_DIR:-target}/debug/krt
+
+export XDG_RUNTIME_DIR=/tmp/krt-runtime
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+printf 'output HEADLESS-1 resolution 1000x700\ndefault_border none\n' > /tmp/sway.conf
+SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock sway -c /tmp/sway.conf > "$out/sway.log" 2>&1 &
+sway=$!
+export SWAYSOCK=$XDG_RUNTIME_DIR/sway.sock
+trap 'kill $sway 2>/dev/null || true' EXIT
+for _ in $(seq 100); do
+    WAYLAND_DISPLAY=$(ls "$XDG_RUNTIME_DIR" | grep -E "^wayland-[0-9]+\$" | head -n 1)
+    [ -n "$WAYLAND_DISPLAY" ] && break
+    sleep 0.1
+done
+export WAYLAND_DISPLAY
+
+fail() { echo "FAILED: $1"; cat "$out/krt.log"; exit 1; }
+wait_for() { for _ in $(seq 100); do [ -e "$1" ] && return 0; sleep 0.1; done; fail "$2"; }
+
+# Typing reaches the shell, the shell's output reaches the screen.
+rm -f /tmp/typed
+KRT_LOG=krt=debug "$krt" -e sh > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 2
+wtype -s 300 'printf "\033[7m KRT \033[0m \033[1mbold\033[0m \033[32mgreen\033[0m 中文かな ┌─┐ %s\n" ok; touch /tmp/typed' -k Return
+wait_for /tmp/typed "typed text did not reach the shell"
+sleep 1
+grim "$out/text.png"
+lit=$(convert "$out/text.png" -threshold 30% -format '%[fx:int(mean*w*h)]' info:)
+[ "$lit" -gt 500 ] || fail "nothing on screen"
+wtype -s 300 'exit' -k Return
+for _ in $(seq 50); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+kill -0 $pid 2>/dev/null && fail "the window stayed open after the shell exited"
+wait $pid || fail "non-zero exit status after exit"
+
+# Endless output neither freezes the picture nor blocks the keyboard.
+KRT_LOG=krt=debug "$krt" -e seq 1 999999999 > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+grim "$out/flood1.png"
+sleep 1
+grim "$out/flood2.png"
+cmp -s "$out/flood1.png" "$out/flood2.png" && fail "endless output freezes the picture"
+wtype -s 300 -M ctrl -k c -m ctrl
+for _ in $(seq 50); do kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+kill -0 $pid 2>/dev/null && { kill -9 $pid; fail "Ctrl+C does not stop endless output"; }
+wait $pid || fail "KRT failed after Ctrl+C"
+
+# Nothing is drawn while nothing changes.
+"$krt" -e cat > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 4
+ticks() { awk '{ print $14 + $15 }' "/proc/$pid/stat"; }
+before=$(ticks)
+sleep 3
+used=$(($(ticks) - before))
+kill $pid
+wait $pid || true
+[ "$used" -le 2 ] || fail "an idle window uses the processor ($used ticks)"
+
+# The clipboard works in both directions.
+printf 'from outside' | wl-copy
+"$krt" -e sh -c 'printf "\033]52;c;ZnJvbSBLUlQ=\007"; read -r line; echo "$line" > /tmp/pasted' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+[ "$(timeout 5 wl-paste -n)" = "from KRT" ] || fail "copying does not work"
+printf 'from outside' | wl-copy
+wtype -s 300 -M ctrl -M shift -k v -m shift -m ctrl
+sleep 1
+wtype -s 300 -k Return
+wait $pid || fail "paste test"
+[ "$(cat /tmp/pasted)" = "from outside" ] || fail "pasting does not work"
+
+# The configured size holds on a scaled monitor.
+swaymsg -q 'for_window [app_id="krt"] floating enable'
+printf '[window]\ncolumns = 40\nrows = 10\n' > /tmp/small.toml
+for scale in 1.5 2.25 3; do
+    swaymsg -q "output HEADLESS-1 scale $scale"
+    "$krt" -c /tmp/small.toml -e sh -c 'sleep 2; stty size > /tmp/size' > "$out/krt.log" 2>&1 || fail "scaled window"
+    [ "$(cat /tmp/size)" = "10 40" ] || fail "wrong size at scale $scale: $(cat /tmp/size)"
+done
+
+# Moving to a monitor with another scale does not show the program sizes in between.
+swaymsg -q 'output HEADLESS-1 scale 2'
+"$krt" -c /tmp/small.toml -e bash -c 'trap "stty size >> /tmp/sizes" WINCH; sleep 2; : > /tmp/sizes; for i in 1 2 3 4 5 6 7 8; do sleep 0.5; done' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 4
+swaymsg -q 'output HEADLESS-1 scale 1'
+wait $pid || fail "scale change"
+grep -qv '^10 40$' /tmp/sizes && fail "wrong sizes during a scale change: $(tr '\n' ',' < /tmp/sizes)"
+
+# A missing shell is reported without a window.
+if "$krt" -e /nonexistent/shell 2> "$out/missing.log"; then fail "missing shell was accepted"; fi
+grep -q /nonexistent/shell "$out/missing.log" || fail "missing shell is not named"
+echo "gui smoke test passed"
