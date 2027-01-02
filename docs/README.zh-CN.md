@@ -2,6 +2,8 @@
 
 [English](../README.md) | 简体中文 | [日本語](README.ja.md)
 
+**使用手册：<https://find1dream.github.io/KRT/manual/zh-CN/>**
+
 *老玻璃，快终端。*
 
 KRT 是一个用 Rust 编写的复古 CRT 终端，有着温暖的荧光。它看起来像一台老显示器，用起来却是

@@ -2,6 +2,8 @@
 
 English | [简体中文](docs/README.zh-CN.md) | [日本語](docs/README.ja.md)
 
+**Manual: <https://find1dream.github.io/KRT/>**
+
 *Old glass, fast shell.*
 
 A retro CRT terminal with warm phosphor, written in Rust. It looks like an old monitor and

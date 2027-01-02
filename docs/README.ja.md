@@ -2,6 +2,8 @@
 
 [English](../README.md) | [简体中文](README.zh-CN.md) | 日本語
 
+**マニュアル：<https://find1dream.github.io/KRT/manual/ja/>**
+
 *古いガラスに、速いシェル。*
 
 KRT は、温かみのある蛍光体の光を再現した、Rust 製のレトロな CRT ターミナルです。見た目は昔の
