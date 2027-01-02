@@ -21,7 +21,7 @@ animation = true
 # true, false, or "battery" for while the computer runs on its battery.
 power_saving = "battery"
 # A notification when a command took this many seconds and the window does not have the focus;
-# 0 for never. The shell has to tell KRT about commands, see the README.
+# 0 for never. The shell has to tell KRT about commands, see the manual.
 notify_after = 0
 
 [window]
@@ -44,7 +44,7 @@ mode = "mono"
 # "amber", "green", "white" or a colour like "#ffb000".
 phosphor = "amber"
 # Less than 1 lets the desktop shine through where nothing is lit. Blurring it is up to the
-# desktop, see the README. Under X11 a window has to be opened with less than 1 for that.
+# desktop, see the manual. Under X11 a window has to be opened with less than 1 for that.
 opacity = 1.0
 
 # Strength of each effect from 0 (off) to 1.

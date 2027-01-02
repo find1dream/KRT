@@ -232,7 +232,7 @@ Agreed with the user on 2027-01-02. Selecting comes first, as it was asked for i
   `F` opens addresses and copies the rest, and so does Ctrl+Shift+O without the mode.
 - [x] 27. **Emoji made of several characters** as one, with the width programs expect.
 - [x] 28. **Sound**: switching on, a hum and keys, made by the program, off by default.
-- [ ] 29. **A manual.** One page per topic for people who use KRT: first steps, selecting and
+- [x] 29. **A manual.** One page per topic for people who use KRT: first steps, selecting and
   searching, images, looks, every setting, shortcuts, problems. English, Chinese and Japanese;
   Markdown in the repository that GitHub Pages shows as a site. The README becomes shorter.
 - [x] 30. **Commands.** Shells say where prompts and output begin (OSC 133). Shortcuts go to the

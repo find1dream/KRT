@@ -1,0 +1,5 @@
+# The manual as a web site, made by GitHub Pages.
+title: KRT
+description: Kinescope Retro Terminal. Old glass, fast shell.
+theme: jekyll-theme-hacker
+exclude: [PLAN.md, DECISIONS.md, README.zh-CN.md, README.ja.md]

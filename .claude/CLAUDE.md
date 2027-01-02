@@ -5,7 +5,8 @@ Read this file, `docs/PLAN.md` and `docs/DECISIONS.md` first in every new sessio
 every context compaction.
 
 All code, comments, documentation and commit messages are in English. The only
-exceptions are the translations of the README in `docs/`; update them with the README.
+exceptions are the translations of the README in `docs/` and of the manual in `docs/manual/`;
+update them with the English text.
 
 ## Environment
 

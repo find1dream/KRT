@@ -116,101 +116,34 @@ A banner greets you for a second when KRT starts a shell; any key skips it.
 | Keys | Action |
 |---|---|
 | Ctrl+Shift+C, Ctrl+Shift+V | Copy, paste |
-| Shift+Insert, middle click | Paste the clipboard, paste the selection |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Text size |
-| Shift+PageUp/PageDown/Home/End | Scroll |
-| Ctrl+Shift+F | Search; Enter and Up go to older matches, Down to newer ones, Esc ends it |
-| Ctrl+Shift+Space | Select with the keys of vim: move with `h j k l w b e 0 $ gg G`, select with `v`, `V` or Ctrl+V, copy with `y`, search with `/` and `n`; Esc ends it. The upper right corner shows the mode |
-| Ctrl+Shift+O | Put a letter on every address, path and commit in view: typing it opens the address or copies the rest. Some have two letters, Esc cancels, and an address that the text does not show needs Enter. While selecting, `F` does the same and `f` always copies |
-| Ctrl+Shift+Up, Ctrl+Shift+Down | Go to the previous or the next prompt [*](#commands) |
-| Ctrl+Shift+Y | Copy the output of the last command [*](#commands) |
+| Shift+PageUp, Shift+PageDown | Scroll |
+| Ctrl+Shift+F | Search the screen and the history |
+| Ctrl+Shift+Space | Select with the keys of vim |
+| Ctrl+Shift+O | Open or copy an address, path or commit by typing its letter |
+| Ctrl+Shift+Up, Ctrl+Shift+Down, Ctrl+Shift+Y | Go from prompt to prompt, copy the output of the last command (needs [a line for your shell](docs/manual/commands.md)) |
 | Ctrl+Shift+N | Another window in the same directory |
-| Ctrl+click | Open an address (Ctrl+Shift+click while a program uses the mouse) |
-| Double click, triple click | Select a word, a line |
-| Shift+mouse | Select text while a program uses the mouse |
 
-The keys can be changed, see `[keys]` in the example configuration.
-
-### Commands
-
-KRT can find prompts, copy the output of a command, and notify you when a long one ends while
-you look at another window. That is off by default: `notify_after = 10` announces those that took
-10 seconds or more, with `notify-send`. The shell has to tell where commands begin. fish 4 does; for zsh add this to the end of
-`~/.zshrc`, and for bash 5.1 or later the same with `bash` to `~/.bashrc`:
-
-```sh
-[[ $TERM_PROGRAM == KRT ]] && eval "$(krt --integration zsh)"
-```
+**The [manual](docs/manual/index.md) has the rest**: selecting, images, old machines, glass and blur,
+sounds, notifications, every setting and shortcut, and what to do when something is wrong.
 
 ## Configure
 
-Copy [`config.example.toml`](assets/config.example.toml) to `~/.config/krt/config.toml`.
-Changes take effect as soon as you save the file; a mistake is shown in the window title. Every
-effect has a strength from 0 to 1 and can be turned off:
+Put what you want to change into `~/.config/krt/config.toml`. Open windows change as soon as you save:
 
 ```toml
 [screen]
 mode = "mono"        # or "color" to keep the colours of programs
 phosphor = "green"   # "amber", "white" or "#rrggbb"
+opacity = 0.9        # glass
 
-[effects]
-curvature = 0
-scanlines = 0.2
+[effects]            # from 0, off, to 1
+curvature = 0.2
+glow = 0.3
 ```
 
-| Effect | Default | |
-|---|---|---|
-| `curvature` | 0.3 | Bulge of the glass; the mouse follows it |
-| `scanlines` | 0.35 | Dark lines, aligned to the pixels of the monitor so text stays sharp |
-| `glow` | 0.5 | Light around bright text |
-| `persistence` | 0.3 | Old text fades instead of disappearing |
-| `vignette` | 0.3 | Darker corners |
-| `mask` | 0 | Red, green and blue stripes of a colour tube |
-| `noise` | 0 | Moving grain; redraws the screen all the time |
-| `flicker` | 0 | Unsteady brightness; redraws the screen all the time |
-
-`machine = "vt220"` at the top of the file changes these defaults; remove the lines it should decide
-from your file. The picture opens with the window and collapses when it closes, unless you set
-`animation = false`.
-
-KRT saves power while a laptop runs on its battery. `power_saving = true` at the top of the file
-does so always, and `false` never. Persistence, glow, noise, flicker and the hum are off then, and
-at most 30 pictures per second are drawn while there is output. Without it, the fading text is drawn 30 times per second for about a third of
-a second after each change; then nothing is drawn until something changes again.
-
-The same file sets the shell, font, window size, scrollback and banner. Except for the font, these
-apply to new windows.
-
-### Sound
-
-Off unless you want it: the tube being switched on, every key, and the hum of the mains while
-the window has the focus. Needs `pw-cat` (PipeWire), `pacat` or `aplay`.
-
-```toml
-[sound]
-start = 0.5
-keys = 0.5
-hum = 0.2
-```
-
-### Transparency
-
-With `opacity = 0.8` under `[screen]` the desktop shines through the glass. Text and glow stay
-as bright as before, and cells with a background colour of their own stay opaque. Under X11, changing
-it from 1 needs a new window.
-
-Blurring what is behind the window is up to the desktop. KDE does it without further settings;
-niri 26.04 or newer needs a rule in its configuration:
-
-```kdl
-window-rule {
-    match app-id="^krt$"
-    draw-border-with-background false
-    background-effect {
-        blur true
-    }
-}
-```
+Sounds, notifications, transparency, noise and flicker are off by default, and KRT saves power while a
+laptop runs on its battery. [All settings](docs/manual/settings.md)
 
 ## Limits
 

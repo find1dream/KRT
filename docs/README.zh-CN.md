@@ -109,90 +109,32 @@ KRT 启动 shell 时会显示约一秒的开机画面，按任意键可以跳过
 | 按键 | 作用 |
 |---|---|
 | Ctrl+Shift+C、Ctrl+Shift+V | 复制、粘贴 |
-| Shift+Insert、鼠标中键 | 粘贴剪贴板内容、粘贴选中的文本 |
 | Ctrl+加号、Ctrl+减号、Ctrl+0 | 调整字号 |
-| Shift+PageUp/PageDown/Home/End | 滚动 |
-| Ctrl+Shift+F | 搜索；回车和 ↑ 找更早的，↓ 找更新的，Esc 结束 |
-| Ctrl+Shift+Space | 用 vim 按键选择：`h j k l w b e 0 $ gg G` 移动，`v`、`V`、Ctrl+V 选择，`y` 复制，`/` 和 `n` 搜索，Esc 结束，右上角会显示当前模式 |
-| Ctrl+Shift+O | 给屏幕上的网址、路径和提交号标上字母，按字母即可打开网址，或复制路径和提交号。目标多时是两个字母，Esc 取消；真实地址与文字不符的链接要再按回车才打开。选择时按 `F` 效果相同，按 `f` 则一律复制 |
-| Ctrl+Shift+↑、Ctrl+Shift+↓ | 跳到上一个或下一个提示符 [*](#命令) |
-| Ctrl+Shift+Y | 复制上一条命令的输出 [*](#命令) |
+| Shift+PageUp、Shift+PageDown | 滚动 |
+| Ctrl+Shift+F | 搜索屏幕和历史 |
+| Ctrl+Shift+Space | 用 vim 按键选择 |
+| Ctrl+Shift+O | 按字母打开或复制屏幕上的网址、路径和提交号 |
+| Ctrl+Shift+↑、Ctrl+Shift+↓、Ctrl+Shift+Y | 在提示符之间跳转、复制上一条命令的输出（需要[为 shell 加一行](manual/zh-CN/commands.md)） |
 | Ctrl+Shift+N | 在同一目录打开新窗口 |
-| Ctrl+单击 | 打开网址（程序占用鼠标时用 Ctrl+Shift+单击） |
-| 双击、三击 | 选中一个词、一行 |
-| Shift+鼠标 | 在程序占用鼠标时选择文本 |
 
-快捷键可以自定义，见配置示例中的 `[keys]`。
-
-### 命令
-
-KRT 能在提示符之间跳转、复制一条命令的输出，还能在你看别的窗口时，用桌面通知告诉你长命令结束了。提醒默认关闭：设置 `notify_after = 10`，运行 10 秒以上的命令就会提醒（需要 `notify-send`）。这些功能要靠 shell 告诉终端命令从哪里开始。fish 4 自带这个功能；zsh 请在 `~/.zshrc` 末尾加上下面这行，bash（5.1 以上）则把 `zsh` 换成 `bash`，加到 `~/.bashrc`：
-
-```sh
-[[ $TERM_PROGRAM == KRT ]] && eval "$(krt --integration zsh)"
-```
+**其他内容都在[使用手册](manual/zh-CN/index.md)里**：选择、图片、老机器、透明和模糊、声音、提醒、全部设置和快捷键，以及遇到问题时怎么办。
 
 ## 配置
 
-把 [`config.example.toml`](../assets/config.example.toml) 复制到
-`~/.config/krt/config.toml`。保存后立即生效；写错时，窗口标题会显示原因。每种效果的强度从 0 到 1，设为 0 即关闭：
+把想改的内容写进 `~/.config/krt/config.toml`，保存后，已打开的窗口立即变化：
 
 ```toml
 [screen]
 mode = "mono"        # 改成 "color" 可保留程序自己的颜色
 phosphor = "green"   # 也可以是 "amber"、"white" 或 "#rrggbb"
+opacity = 0.9        # 透明玻璃
 
-[effects]
-curvature = 0
-scanlines = 0.2
+[effects]            # 从 0（关闭）到 1
+curvature = 0.2
+glow = 0.3
 ```
 
-| 效果 | 默认值 | 说明 |
-|---|---|---|
-| `curvature` | 0.3 | 玻璃的弧度，鼠标位置会随之校正 |
-| `scanlines` | 0.35 | 暗色横线，与显示器像素对齐，文字保持清晰 |
-| `glow` | 0.5 | 明亮文字周围的光晕 |
-| `persistence` | 0.3 | 旧文字逐渐淡出，而不是立刻消失 |
-| `vignette` | 0.3 | 四角变暗 |
-| `mask` | 0 | 彩色显像管的红绿蓝条纹 |
-| `noise` | 0 | 流动的噪点，会让屏幕一直重绘 |
-| `flicker` | 0 | 亮度闪烁，会让屏幕一直重绘 |
-
-在文件最上方写 `machine = "vt220"` 会换掉这些默认值；想让它决定的项目，请从文件里删掉。窗口打开时画面会展开，关闭时会收成一个亮点，不喜欢可以设置 `animation = false`。
-
-笔记本用电池时，KRT 会自动省电。在文件最上方设置 `power_saving = true` 则一直省电，设为 `false` 则从不省电。
-省电时会关闭余辉、辉光、噪点、闪烁和嗡鸣，有输出时每秒最多绘制 30 次。不省电时，每次画面变化后，淡出的文字会以每秒 30 次的频率
-绘制约三分之一秒，之后直到下次变化都不再绘制。
-
-shell、字体、窗口大小、回滚行数和开机画面也在这个文件里设置；除字体外，只对新窗口生效。
-
-### 声音
-
-默认关闭。可以打开三种声音：开机声、按键声，以及窗口有焦点时的电流嗡鸣。需要系统里有 `pw-cat`（PipeWire）、`pacat` 或 `aplay`。
-
-```toml
-[sound]
-start = 0.5   # 开机
-keys = 0.5    # 按键
-hum = 0.2     # 嗡鸣
-```
-
-### 透明背景
-
-在 `[screen]` 下设置 `opacity = 0.8`，桌面就会从玻璃后面透出来。文字和辉光的亮度不变，程序自己
-设了背景色的地方仍然不透明。
-
-窗口后面的模糊效果由桌面负责。KDE 不需要额外设置；niri 26.04 或更新版本需要在它的配置里加一条规则：
-
-```kdl
-window-rule {
-    match app-id="^krt$"
-    draw-border-with-background false
-    background-effect {
-        blur true
-    }
-}
-```
+声音、提醒、透明、噪点和闪烁默认关闭；笔记本用电池时，KRT 会自动省电。[全部设置](manual/zh-CN/settings.md)
 
 ## 已知限制
 
