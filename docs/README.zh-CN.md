@@ -140,7 +140,7 @@ glow = 0.3
 
 ## 已知限制
 
-KRT 还很年轻，目前是 0.2.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、Sixel 图片和闪烁文字，也不支持 Windows 和 macOS。较小的取舍见
+KRT 还很年轻，目前是 0.3.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、Sixel 图片和闪烁文字，也不支持 Windows 和 macOS。较小的取舍见
 [`DECISIONS.md`](DECISIONS.md)（英文）。
 
 需要诊断信息时，设置环境变量 `KRT_LOG=krt=debug`。日志不会包含终端内容。

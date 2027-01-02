@@ -149,7 +149,7 @@ laptop runs on its battery. [All settings](docs/manual/settings.md)
 
 ## Limits
 
-KRT is young: version 0.2.0. It has no tabs or splits (use tmux), ligatures, sixel
+KRT is young: version 0.3.0. It has no tabs or splits (use tmux), ligatures, sixel
 images or blinking text. Windows and macOS are not supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.
