@@ -2,7 +2,7 @@
 
 English | [简体中文](docs/README.zh-CN.md) | [日本語](docs/README.ja.md)
 
-**Manual: <https://find1dream.github.io/KRT/>**
+**[Manual](https://find1dream.github.io/KRT/)**
 
 *Old glass, fast shell.*
 

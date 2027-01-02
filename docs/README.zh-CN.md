@@ -2,7 +2,7 @@
 
 [English](../README.md) | 简体中文 | [日本語](README.ja.md)
 
-**使用手册：<https://find1dream.github.io/KRT/manual/zh-CN/>**
+**[使用手册](https://find1dream.github.io/KRT/manual/zh-CN/)**
 
 *老玻璃，快终端。*
 
