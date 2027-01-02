@@ -113,7 +113,8 @@ KRT 启动 shell 时会显示约一秒的开机画面，按任意键可以跳过
 | Ctrl+加号、Ctrl+减号、Ctrl+0 | 调整字号 |
 | Shift+PageUp/PageDown/Home/End | 滚动 |
 | Ctrl+Shift+F | 搜索；回车和 ↑ 找更早的，↓ 找更新的，Esc 结束 |
-| Ctrl+Shift+Space | 用 vim 按键选择：`h j k l w b e 0 $ gg G` 移动，`v`、`V`、Ctrl+V 选择，`y` 复制，`/` 和 `n` 搜索，Esc 结束 |
+| Ctrl+Shift+Space | 用 vim 按键选择：`h j k l w b e 0 $ gg G` 移动，`v`、`V`、Ctrl+V 选择，`y` 复制，`/` 和 `n` 搜索，Esc 结束，右上角会显示当前模式 |
+| Ctrl+Shift+O | 给屏幕上的网址、路径和提交号标上字母，按字母即可打开网址，或复制路径和提交号。目标多时是两个字母，Esc 取消；真实地址与文字不符的链接要再按回车才打开。选择时按 `F` 效果相同，按 `f` 则一律复制 |
 | Ctrl+单击 | 打开网址（程序占用鼠标时用 Ctrl+Shift+单击） |
 | 双击、三击 | 选中一个词、一行 |
 | Shift+鼠标 | 在程序占用鼠标时选择文本 |

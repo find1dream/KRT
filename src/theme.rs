@@ -68,7 +68,7 @@ impl Theme {
         }
     }
 
-    /// Colours of a cell. `highlighted` swaps them, for the cursor and the selection.
+    /// Colours of a cell. `highlighted` swaps them, for the cursor.
     pub fn paint(&self, fg: Color, bg: Color, flags: Flags, highlighted: bool) -> Paint {
         let swap = flags.contains(Flags::INVERSE) != highlighted;
         match self.mode {

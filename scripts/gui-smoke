@@ -135,6 +135,76 @@ kill $pid
 wait $pid || true
 [ "$(cat /tmp/opened)" = "https://real.example/x" ] || fail "Enter does not open the address"
 
+# Labels open an address at once if the text says where it leads, and copy a path.
+: > /tmp/opened
+: > /tmp/got3
+PATH=/tmp/fake:$PATH "$krt" -e sh -c 'printf "https://first.example/a and /usr/share/doc\n\033]8;;https://real.example/x\033\\\\https://text.example\033]8;;\033\\\\\n"; exec cat > /tmp/got3' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl
+sleep 0.5
+grim "$out/labels.png"
+wtype -s 300 d
+sleep 1
+[ "$(cat /tmp/opened)" = "https://first.example/a" ] || fail "a label opens: $(cat /tmp/opened)"
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 a
+sleep 1
+[ "$(wl-paste -n)" = "/usr/share/doc" ] || fail "a label copies: $(wl-paste -n)"
+# What pretends to lead somewhere else needs a look at the bar and Enter.
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 s
+sleep 1
+[ "$(cat /tmp/opened)" = "https://first.example/a" ] || fail "a label opens what it does not show"
+wtype -s 300 -k Return
+sleep 1
+[ "$(cat /tmp/opened)" = "https://real.example/x" ] || fail "Enter does not open it after that"
+# In the mode, which goes on.
+wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl -s 300 f -s 300 d
+sleep 1
+[ "$(wl-paste -n)" = "https://first.example/a" ] || fail "f does not copy: $(wl-paste -n)"
+grim "$out/mode.png"
+: > /tmp/opened
+wtype -s 300 F -s 300 d
+sleep 1
+[ "$(cat /tmp/opened)" = "https://first.example/a" ] || fail "F does not open: $(cat /tmp/opened)"
+wtype -s 300 v
+sleep 0.5
+grim "$out/visual.png"
+wtype -s 300 -k Escape
+# Modifiers do not choose, and scrolling ends what the shortcut began.
+: > /tmp/opened
+wtype -s 300 -k Escape -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 -M ctrl -k d -m ctrl -M ctrl -k c -m ctrl
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 -M shift -k Prior -m shift
+sleep 0.5
+[ -s /tmp/opened ] && fail "a label was chosen with Ctrl: $(cat /tmp/opened)"
+wtype -s 300 'typed' -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/got3)" = typed ] || fail "the program got letters of labels: $(cat /tmp/got3)"
+
+# Letters do not reach the program when output removes the labels.
+"$krt" -e sh -c 'printf "https://first.example/a\n"; (sleep 5; printf "\033[H\033[2J") & exec cat > /tmp/got4' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl
+sleep 4
+wtype -s 300 s -s 300 -k Escape -s 300 'typed' -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/got4)" = typed ] || fail "the program got a letter after the labels: $(cat /tmp/got4)"
+
+# An address with a hidden part does not open at once.
+: > /tmp/opened
+PATH=/tmp/fake:$PATH "$krt" -e sh -c 'printf "https://good.example\033[8m.evil.example/\033[m\n"; exec cat' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 s
+sleep 1
+[ -s /tmp/opened ] && fail "an address with a hidden part opened: $(cat /tmp/opened)"
+kill $pid
+wait $pid || true
+
 # A changed configuration is used at once; a wrong one is reported in the title and ignored.
 live=/tmp/live/config.toml
 mkdir -p /tmp/live

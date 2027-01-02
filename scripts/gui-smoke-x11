@@ -90,6 +90,25 @@ xdotool click 1
 sleep 0.5
 xdotool keyup ctrl
 [ "$(cat /tmp/opened)" = "https://example.org/page" ] || { echo "FAILED: a click does not open the address while selecting"; failed=1; }
+# A label whose key is held opens once, and nothing reaches the program.
+: > /tmp/opened
+PATH=/tmp/fake:$PATH "$krt" -e sh -c 'echo https://held.example/; exec cat > /tmp/held' > "$out/held.log" 2>&1 &
+held=$!
+sleep 3
+xdotool windowfocus "$(xdotool search --class krt | grep -v "^$window\$" | tail -n 1)"
+sleep 0.3
+xdotool key --clearmodifiers ctrl+shift+o
+sleep 0.5
+xdotool keydown s
+sleep 1.2
+xdotool keyup s
+xdotool key Return
+sleep 0.5
+kill $held
+[ "$(cat /tmp/opened)" = "https://held.example/" ] || { echo "FAILED: a held label opens $(cat /tmp/opened)"; failed=1; }
+[ -z "$(tr -d '\n' < /tmp/held)" ] || { echo "FAILED: a held label reaches the program: $(cat /tmp/held)"; failed=1; }
+xdotool windowfocus "$window"
+sleep 0.3
 # Also right after a search that found nothing.
 : > /tmp/opened
 xdotool key --clearmodifiers ctrl+shift+space

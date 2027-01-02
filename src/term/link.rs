@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::cell::Flags;
+use super::cell::{Cell, Flags};
 use super::grid::Grid;
 use super::selection::Span;
 
@@ -144,34 +144,56 @@ pub(super) fn at(grid: &Grid, line: u64, col: usize) -> Option<Link> {
         .iter()
         .filter_map(|(line, col)| character(grid, *line, *col))
         .collect();
-    // Every character is one byte, and one cell. An address may contain another one.
-    let mut searched = 0;
-    let (start, end) = loop {
-        let schemes = SCHEMES.iter();
-        let start = schemes
-            .filter_map(|scheme| text[searched..].find(scheme))
-            .min()?;
-        let start = searched + start;
-        if start > here {
-            return None;
-        }
-        let end = start + before_bracket(&text[start..]);
-        if here < end {
-            break (start, end);
-        }
-        searched = end;
-    };
-    let address = without_punctuation(&text[start..end]);
-    let scheme = SCHEMES
-        .iter()
-        .find(|scheme| address.starts_with(**scheme))?;
-    if address.len() == scheme.len() || here >= start + address.len() {
-        return None;
-    }
+    // Every character is one byte, and one cell.
+    let found = find(&text)
+        .into_iter()
+        .find(|range| range.contains(&here))?;
+    let address = &text[found.clone()];
     Some(Link {
         address: is_fine(address).then(|| address.into())?,
-        span: span(&cells[start..start + address.len()])?,
+        span: span(&cells[found])?,
     })
+}
+
+/// Where addresses are in characters that can be part of one. Some may not be fine.
+fn find(text: &str) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let rest = &text[start..];
+        let Some(scheme) = SCHEMES.iter().find(|scheme| rest.starts_with(**scheme)) else {
+            start += 1;
+            continue;
+        };
+        // An address may contain another one.
+        let end = before_bracket(rest);
+        let address = without_punctuation(&rest[..end]);
+        if address.starts_with(scheme) && address.len() > scheme.len() {
+            found.push(start..start + address.len());
+        }
+        start += end.max(1);
+    }
+    found
+}
+
+/// The addresses in a line of text that can be opened, by the index of its cells.
+pub(super) fn in_cells(cells: &[&Cell]) -> Vec<(Range<usize>, Arc<str>)> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for run in cells.chunk_by(|a, b| is_address(a.c) == is_address(b.c)) {
+        let text: String = run.iter().map(|cell| cell.c).collect();
+        // Everything that is not part of an address may be longer than a byte.
+        if is_address(run[0].c) {
+            let addresses = find(&text).into_iter();
+            let addresses = addresses.filter(|range| is_fine(&text[range.clone()]));
+            found.extend(addresses.map(|range| {
+                let address = text[range.clone()].into();
+                (start + range.start..start + range.end, address)
+            }));
+        }
+        start += run.len();
+    }
+    found
 }
 
 fn character(grid: &Grid, line: u64, col: usize) -> Option<char> {

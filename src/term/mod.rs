@@ -473,6 +473,12 @@ impl Terminal {
         link::at(&self.state.screen().grid, self.view_line(at.row), at.col)
     }
 
+    /// The addresses in cells that belong together, by their index. Those of programs, which may
+    /// have another text, are not among them.
+    pub fn addresses(cells: &[&Cell]) -> Vec<(Range<usize>, Arc<str>)> {
+        link::in_cells(cells)
+    }
+
     pub fn clear_selection(&mut self) {
         self.state.dirty |= self.state.selection.take().is_some();
     }

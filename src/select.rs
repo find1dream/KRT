@@ -30,15 +30,17 @@ pub enum Outcome {
     },
     /// Open the address at the cursor.
     Open,
+    /// Show labels to choose from, for copying if that is true and otherwise for opening.
+    Labels {
+        copy: bool,
+    },
     Leave,
 }
 
-/// Looks for a character in the line.
+/// Looks for a character in the line, and stops before it.
 #[derive(Debug, Clone, Copy)]
 struct Find {
     back: bool,
-    /// Stop before it.
-    short: bool,
 }
 
 /// What the next key completes.
@@ -77,6 +79,16 @@ impl Selecting {
             count: None,
             pending: None,
             found: None,
+        }
+    }
+
+    /// What the keys do now, in a few letters.
+    pub fn sign(&self) -> &'static str {
+        match self.from {
+            None => "◆ VIM",
+            Some((SelectionKind::Line, _)) => "≡ LINE",
+            Some((SelectionKind::Block, _)) => "■ BLOCK",
+            Some(_) => "► VISUAL",
         }
     }
 
@@ -254,11 +266,10 @@ impl Selecting {
             'b' | 'B' => self.repeat(terminal, count, |text, at| text.word_start(at, c == 'B')),
             '}' => self.paragraph(terminal, count, false),
             '{' => self.paragraph(terminal, count, true),
-            'f' | 't' | 'F' | 'T' => {
-                let find = Find {
-                    back: c.is_uppercase(),
-                    short: matches!(c, 't' | 'T'),
-                };
+            'f' => return Outcome::Labels { copy: true },
+            'F' => return Outcome::Labels { copy: false },
+            't' | 'T' => {
+                let find = Find { back: c == 'T' };
                 self.pending = Some(Pending::Find(find, number));
             }
             ';' | ',' => {
@@ -431,7 +442,7 @@ impl Selecting {
         };
         let mut at = self.at;
         let mut count = count.unwrap_or(1).min(MAX_STEPS);
-        if again && find.short && step(at).is_some_and(|next| text.char(next) == wanted) {
+        if again && step(at).is_some_and(|next| text.char(next) == wanted) {
             // It is just before this one.
             count += 1;
         }
@@ -441,7 +452,7 @@ impl Selecting {
             };
             if text.char(next) == wanted {
                 count -= 1;
-                if count == 0 && find.short {
+                if count == 0 {
                     break;
                 }
             }
@@ -746,7 +757,7 @@ mod tests {
             ("3nj", (1, 0)),
             ("3ll0", (0, 0)),
             ("2v0", (0, 0)),
-            ("3f<j", (1, 0)),
+            ("3t<j", (1, 0)),
             ("L", (5, 0)),
             ("LH", (0, 0)),
             ("M", (2, 0)),
@@ -816,17 +827,17 @@ mod tests {
     fn finding_a_character() {
         let text = "a.b.c.d";
         for (keys, place) in [
-            ("f.", (0, 1)),
-            ("2f.", (0, 3)),
-            ("f.;", (0, 3)),
-            ("f.;;,", (0, 3)),
             ("t.", (0, 0)),
             ("tb", (0, 1)),
-            ("$F.", (0, 5)),
+            ("2t.", (0, 2)),
+            ("t.;", (0, 2)),
+            ("t.;;", (0, 4)),
             ("$Tb", (0, 3)),
-            ("fx", (0, 0)),
-            ("9f.", (0, 0)),
-            ("f<l", (0, 1)),
+            ("$T.", (0, 6)),
+            ("$T.;", (0, 4)),
+            ("tx", (0, 0)),
+            ("9t.", (0, 0)),
+            ("t<l", (0, 1)),
         ] {
             assert_eq!(after(text, keys), place, "{keys}");
         }
@@ -897,6 +908,8 @@ mod tests {
             ("?", Outcome::Search { up: true }),
             ("n", Outcome::Next { reverse: false }),
             ("N", Outcome::Next { reverse: true }),
+            ("f", Outcome::Labels { copy: true }),
+            ("F", Outcome::Labels { copy: false }),
             ("0o", Outcome::Moved),
             ("0w\r", Outcome::Moved),
         ] {
@@ -999,7 +1012,7 @@ mod tests {
     fn special_keys_are_not_characters_to_find() {
         let mut terminal = terminal(20, 3, "a h h");
         let mut selecting = Selecting::new(&terminal);
-        press(&mut selecting, &mut terminal, "0llf");
+        press(&mut selecting, &mut terminal, "0llt");
         let left = Key::Special(Special::Left);
         selecting.press(left, Modifiers::default(), &mut terminal);
         assert_eq!(selecting.place().col, 1);
@@ -1015,7 +1028,7 @@ mod tests {
         let mut terminal = Terminal::new(Size::new(100, 3), 10_000, colors);
         terminal.feed("x".repeat(1_000_000).as_bytes());
         let mut selecting = Selecting::new(&terminal);
-        for keys in ["ggfz", "gge", "ggw", "G99999b"] {
+        for keys in ["ggtz", "gge", "ggw", "G99999b"] {
             press(&mut selecting, &mut terminal, keys);
         }
         // The walk itself is limited.

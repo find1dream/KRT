@@ -26,6 +26,7 @@ use crate::geometry::{Curvature, Layout};
 use crate::input::ime::Composer;
 use crate::input::keyboard::{Key, Shortcut, Special, Typed, latin_key};
 use crate::input::{Modifiers, mouse, paste};
+use crate::labels::{Choice, Label, Labels, Target, What};
 use crate::open;
 use crate::pty::{Command, PtyError};
 use crate::render::{self, Glyphs, Gpu, Moment, Overlay, RenderError, Renderer, Scene};
@@ -162,6 +163,9 @@ pub fn run(
         composer: Composer::default(),
         selecting: None,
         waiting: VecDeque::new(),
+        labels: None,
+        briefly: None,
+        key_was_taken: false,
         ime_allowed: true,
         ime_area: None,
         modifiers: Modifiers::default(),
@@ -235,6 +239,13 @@ struct Pointer {
     wheel: mouse::Wheel,
 }
 
+/// Selecting that ends once something was chosen.
+#[derive(Debug, Clone, Copy)]
+struct Briefly {
+    /// The view was not scrolled back.
+    at_end: bool,
+}
+
 struct App {
     config: Config,
     /// Why the file with the configuration was not used when it changed.
@@ -253,6 +264,11 @@ struct App {
     selecting: Option<Selecting>,
     /// Keys that came while the cursor was still on its way to a match.
     waiting: VecDeque<(Typed, Modifiers)>,
+    labels: Option<Labels>,
+    /// Selecting ends once something was chosen.
+    briefly: Option<Briefly>,
+    /// The last key was pressed while the keyboard selected.
+    key_was_taken: bool,
     ime_allowed: bool,
     /// What the input method knows about the place of the cursor.
     ime_area: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
@@ -550,6 +566,9 @@ impl App {
     }
 
     fn fit(&mut self, size: Size) {
+        if let Some(labels) = &mut self.labels {
+            labels.clear();
+        }
         let before = self.session.terminal.size();
         let places = self.selecting.iter_mut().flat_map(Selecting::places);
         let places = places.chain(self.bar.places());
@@ -602,6 +621,10 @@ impl App {
     fn draw(&mut self) {
         // Output may have replaced it.
         self.find_link();
+        let terminal = &self.session.terminal;
+        if let Some(labels) = &mut self.labels {
+            labels.look(terminal);
+        }
         let Some(view) = &mut self.view else {
             return;
         };
@@ -658,7 +681,22 @@ impl App {
             }
         };
         let preedit = self.composer.preedit();
-        let (bar, composing_at) = self.bar.text(view.layout.size.cols(), preedit);
+        let (bar, composing_at) = if self.labels.is_some() {
+            // It would hide something that has a label.
+            (String::new(), None)
+        } else {
+            self.bar.text(view.layout.size.cols(), preedit)
+        };
+        let labels = self
+            .labels
+            .as_ref()
+            .map(|labels| labels.visible().collect());
+        let labels: Vec<Label<'_>> = labels.unwrap_or_default();
+        let sign = match (&self.labels, &self.selecting) {
+            (Some(labels), _) => labels.sign(),
+            (None, Some(selecting)) => selecting.sign(),
+            (None, None) => "",
+        };
         let overlay = Overlay {
             focused: self.focused,
             // It is part of the bar if that is open.
@@ -666,6 +704,8 @@ impl App {
             bar: &bar,
             link: self.bar.link().map(|link| link.span),
             cursor: self.selecting.as_ref().map(Selecting::place),
+            labels: &labels,
+            sign,
         };
         let banner = self
             .banner
@@ -690,7 +730,10 @@ impl App {
         let _ = view.gpu.device.poll(wgpu::PollType::Poll);
         if !view.gpu.has_failed() {
             self.gpu_failures = 0;
-            self.bar.was_shown();
+            match &mut self.labels {
+                Some(labels) => labels.was_shown(),
+                None => self.bar.was_shown(),
+            }
         }
         if suboptimal {
             view.surface
@@ -733,6 +776,14 @@ impl App {
         if self.composer.is_composing() {
             return;
         }
+        if event.repeat {
+            // It is still the key that chose or ended something, and not meant for the program.
+            if self.key_was_taken && self.selecting.is_none() {
+                return;
+            }
+        } else {
+            self.key_was_taken = self.selecting.is_some();
+        }
         let text;
         let key = match &event.logical_key {
             // With Ctrl its text is a control byte.
@@ -764,6 +815,10 @@ impl App {
                 self.press(Key::Text(&latin));
                 return;
             }
+        }
+        if event.repeat && self.labels.is_some() {
+            // The key that made them appear is not meant for them.
+            return;
         }
         self.press(key);
     }
@@ -830,6 +885,7 @@ impl App {
             }
             Shortcut::Paste => self.ask_to_paste(Board::Clipboard),
             Shortcut::Search => {
+                self.labels = None;
                 self.waiting.clear();
                 let origin = self.selecting.as_ref().map(|cursor| (cursor.place(), true));
                 self.open_search(origin);
@@ -846,6 +902,22 @@ impl App {
                     self.clock.changed();
                 }
             },
+            Shortcut::Labels => {
+                let Some(labels) = Labels::new(terminal, false) else {
+                    return;
+                };
+                self.waiting.clear();
+                self.bar.close_search();
+                if self.selecting.is_none() {
+                    self.briefly = Some(Briefly {
+                        at_end: terminal.view_offset() == 0,
+                    });
+                    terminal.clear_selection();
+                    self.selecting = Some(Selecting::new(terminal));
+                }
+                self.labels = Some(labels);
+                self.clock.changed();
+            }
             Shortcut::PageUp => self.scroll(page),
             Shortcut::PageDown => self.scroll(-page),
             Shortcut::Top => self.scroll(isize::MAX),
@@ -858,6 +930,11 @@ impl App {
 
     /// Scrolls the view for the user.
     fn scroll(&mut self, rows: isize) {
+        if rows == 0 {
+            return;
+        }
+        // They are for what was in the view.
+        self.drop_labels();
         let terminal = &mut self.session.terminal;
         terminal.scroll_view(rows);
         if let Some(selecting) = &mut self.selecting {
@@ -893,6 +970,22 @@ impl App {
             self.clock.changed();
             return;
         }
+        if let Some(labels) = &mut self.labels {
+            match labels.press(key, self.modifiers) {
+                Choice::Open => {}
+                Choice::Chosen(target) => {
+                    let copy = labels.copy;
+                    self.labels = None;
+                    self.choose(target, copy);
+                }
+                Choice::Cancelled => {
+                    self.labels = None;
+                    self.end_briefly();
+                }
+            }
+            self.clock.changed();
+            return;
+        }
         self.bar.dismiss();
         let outcome = selecting.press(key, self.modifiers, terminal);
         let at = selecting.place();
@@ -906,11 +999,34 @@ impl App {
                 self.find_link();
                 if let Some(address) = self.bar.visible_address() {
                     open::open(address);
+                    self.end_briefly();
                 }
             }
+            Outcome::Labels { copy } => self.labels = Labels::new(terminal, copy),
             Outcome::Leave => self.leave_selecting(),
         }
         self.clock.changed();
+    }
+
+    /// Opens or copies what has the label that was typed.
+    fn choose(&mut self, target: Target, copy: bool) {
+        match target.what {
+            What::Address { address, plain } if !copy => {
+                if !plain {
+                    // The bar says where it leads, and Enter opens it.
+                    if let Some(selecting) = &mut self.selecting {
+                        selecting.go_to(target.at, &mut self.session.terminal);
+                    }
+                    return;
+                }
+                open::open(&address);
+            }
+            _ => {
+                let text = target.text().to_owned();
+                self.clipboard.copy(Board::Clipboard, text);
+            }
+        }
+        self.end_briefly();
     }
 
     /// Goes on with what waited for the end of a search.
@@ -927,13 +1043,36 @@ impl App {
 
     /// Ends it and returns to the cursor of the program.
     fn leave_selecting(&mut self) {
+        if self.briefly.is_some() {
+            self.end_briefly();
+            return;
+        }
         self.stop_selecting();
         self.session.terminal.scroll_view(isize::MIN);
+    }
+
+    /// Ends what the shortcut for labels started, with the view where it was.
+    fn end_briefly(&mut self) {
+        if let Some(Briefly { at_end }) = self.briefly {
+            self.stop_selecting();
+            if at_end {
+                self.session.terminal.scroll_view(isize::MIN);
+            }
+        }
+    }
+
+    /// For when the text below them moves.
+    fn drop_labels(&mut self) {
+        if self.labels.take().is_some() && self.briefly.is_some() {
+            self.stop_selecting();
+        }
     }
 
     /// Ends it, but the view stays.
     fn stop_selecting(&mut self) {
         if self.selecting.take().is_some() {
+            self.labels = None;
+            self.briefly = None;
             self.bar.close_search();
             self.session.terminal.clear_selection();
             self.find_link();

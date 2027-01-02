@@ -62,7 +62,7 @@ flicker = 0
 # backspace, escape, up, down, left, right, home, end, insert, delete, pageup and pagedown.
 # Write the character that appears, so ctrl+@ and not ctrl+shift+2, and Latin letters also for
 # keyboards with others. Keys that only add an accent to the next letter do not work.
-# Actions: copy, paste, search, select, zoom-in, zoom-out, zoom-reset, page-up, page-down, top,
+# Actions: copy, paste, search, select, labels, zoom-in, zoom-out, zoom-reset, page-up, page-down, top,
 # bottom, none.
 [keys]
 # "alt+c" = "copy"

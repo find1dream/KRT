@@ -8,8 +8,9 @@ use krt::base64;
 use krt::config::{Effects, FontConfig, ScreenConfig, ScreenMode};
 use krt::font::Fonts;
 use krt::geometry::Layout;
+use krt::labels::Label;
 use krt::render::{Glyphs, Gpu, Image, Moment, Offscreen, Overlay, Renderer, Scene};
-use krt::term::{Place, Point, Seek, Size, Span, Terminal};
+use krt::term::{Place, Point, Seek, SelectionKind, Size, Span, Terminal};
 use krt::theme::{Theme, xterm_color};
 
 const FOCUSED: Overlay<'static> = Overlay {
@@ -18,6 +19,8 @@ const FOCUSED: Overlay<'static> = Overlay {
     bar: "",
     link: None,
     cursor: None,
+    labels: &[],
+    sign: "",
 };
 
 struct Setup {
@@ -116,6 +119,8 @@ fn cursor_shapes_and_focus() {
             bar: "",
             link: None,
             cursor: None,
+            labels: &[],
+            sign: "",
         };
         let image = setup.draw(&setup.terminal(text), overlay);
         setup.light(&image, 0, 0, 1)
@@ -140,6 +145,142 @@ fn the_cursor_for_selecting_replaces_the_other_one() {
         assert_eq!(setup.light(&image, 1, 0, 2), 0);
         assert!(setup.light(&image, 1, 2, 1) > 0);
     }
+}
+
+#[test]
+fn selected_text_is_lit_a_little() {
+    let mut setup = Setup::new(6, 2);
+    let hidden = "\x1b[?25l";
+    for text in ["", "ab", "\x1b[7mab", "\x1b[30mab"] {
+        let text = format!("{hidden}{text}");
+        let mut terminal = setup.terminal(&text);
+        let at = |col| Place { line: 0, col };
+        let plain = setup.draw(&terminal, FOCUSED);
+        terminal.select_between(SelectionKind::Line, at(0), at(5));
+        let selected = setup.draw(&terminal, FOCUSED);
+        let reverse = setup.draw(&setup.terminal(&format!("{hidden}\x1b[7m      ")), FOCUSED);
+        // The end of the line has no text.
+        let (before, now) = (
+            setup.light(&plain, 0, 3, 3),
+            setup.light(&selected, 0, 3, 3),
+        );
+        assert!(now > before, "{text:?}");
+        assert!(4 * now < setup.light(&reverse, 0, 3, 3), "{text:?}");
+        if text.ends_with("ab") {
+            let (with_text, without) = (
+                setup.light(&selected, 0, 0, 2),
+                setup.light(&selected, 0, 3, 2),
+            );
+            assert!(with_text > without, "{text:?}: {with_text} {without}");
+        }
+    }
+}
+
+#[test]
+fn a_sign_makes_room() {
+    let mut setup = Setup::new(20, 4);
+    let terminal = setup.terminal("\x1b[?25l");
+    let plain = setup.draw(&terminal, FOCUSED);
+    let mut rows = |overlay: Overlay<'_>| -> Vec<u32> {
+        let image = setup.draw(
+            &terminal,
+            Overlay {
+                sign: "VIM",
+                ..overlay
+            },
+        );
+        let light = |row| setup.light(&image, row, 15, 5) > setup.light(&plain, row, 15, 5);
+        (0..4).filter(|row| light(*row)).collect()
+    };
+    let at = |line, col| Place { line, col };
+    assert_eq!(rows(FOCUSED), [0]);
+    let cursor = |col| Overlay {
+        cursor: Some(at(0, col)),
+        ..FOCUSED
+    };
+    assert_eq!(rows(cursor(3)), [0]);
+    assert_eq!(rows(cursor(16)), [0, 1], "the cursor and below it the sign");
+    let label = Label {
+        at: at(0, 17),
+        end: at(0, 19),
+        text: "s",
+        typed: 0,
+    };
+    let labels = Overlay {
+        labels: &[label],
+        ..FOCUSED
+    };
+    assert_eq!(rows(labels), [0, 1], "the label and below it the sign");
+}
+
+#[test]
+fn a_sign_does_not_hide_a_wide_cursor() {
+    let mut setup = Setup::new(20, 4);
+    let terminal = setup.terminal(&format!("\x1b[?25l{}漢", " ".repeat(15)));
+    let overlay = Overlay {
+        cursor: Some(Place { line: 0, col: 15 }),
+        ..FOCUSED
+    };
+    let plain = setup.draw(&terminal, overlay);
+    let signed = setup.draw(
+        &terminal,
+        Overlay {
+            sign: "VIM",
+            ..overlay
+        },
+    );
+    assert_eq!(
+        setup.light(&signed, 0, 15, 2),
+        setup.light(&plain, 0, 15, 2)
+    );
+}
+
+#[test]
+fn a_sign_wider_than_the_window_is_left_out() {
+    let mut setup = Setup::new(4, 2);
+    let terminal = setup.terminal("ab");
+    let plain = setup.draw(&terminal, FOCUSED);
+    let signed = setup.draw(
+        &terminal,
+        Overlay {
+            sign: "VISUAL",
+            ..FOCUSED
+        },
+    );
+    assert_eq!(plain.rgba, signed.rgba);
+}
+
+#[test]
+fn labels_show_what_they_name() {
+    let mut setup = Setup::new(8, 2);
+    let terminal = setup.terminal("\x1b[?25lab cdefg");
+    let plain = setup.draw(&terminal, FOCUSED);
+    let mut label = |from, to, typed| {
+        let label = Label {
+            at: Place { line: 0, col: from },
+            end: Place { line: 0, col: to },
+            text: "sa",
+            typed,
+        };
+        let overlay = Overlay {
+            labels: &[label],
+            ..FOCUSED
+        };
+        setup.draw(&terminal, overlay)
+    };
+    let (start, edge, typed) = (label(3, 6, 0), label(7, 8, 0), label(3, 6, 1));
+    // One letter fits before it, so the other one covers its beginning.
+    assert!(setup.light(&start, 0, 2, 1) > setup.light(&plain, 0, 2, 1));
+    assert_ne!(setup.light(&start, 0, 3, 1), setup.light(&plain, 0, 3, 1));
+    assert_eq!(setup.light(&start, 0, 4, 2), setup.light(&plain, 0, 4, 2));
+    // The rest is darker, but can still be read.
+    let (faint, before) = (setup.light(&start, 0, 0, 2), setup.light(&plain, 0, 0, 2));
+    assert!(faint < before && faint > 0, "{faint} {before}");
+    assert!(setup.light(&start, 0, 6, 2) < setup.light(&plain, 0, 6, 2));
+    // It stays within the screen.
+    assert!(setup.light(&edge, 0, 6, 2) > setup.light(&plain, 0, 6, 2));
+    assert_ne!(setup.light(&typed, 0, 2, 1), setup.light(&start, 0, 2, 1));
+    assert_eq!(setup.light(&typed, 0, 3, 1), setup.light(&start, 0, 3, 1));
 }
 
 #[test]
@@ -178,6 +319,8 @@ fn preedit_covers_the_cells_at_the_cursor() {
         bar: "",
         link: None,
         cursor: None,
+        labels: &[],
+        sign: "",
     };
     let with = setup.draw(&terminal, overlay);
     let without = setup.draw(&setup.terminal("abcdef\x1b[?25l"), FOCUSED);
@@ -200,6 +343,8 @@ fn preedit_is_visible_when_the_program_hides_the_cursor() {
         bar: "",
         link: None,
         cursor: None,
+        labels: &[],
+        sign: "",
     };
     let image = setup.draw(&terminal, overlay);
     assert!(setup.light(&image, 0, 0, 2) > 0);
@@ -486,6 +631,8 @@ fn under_cursor(setup: &mut Setup, z: i32, preedit: &str) -> Image {
         bar: "",
         link: None,
         cursor: None,
+        labels: &[],
+        sign: "",
     };
     setup.draw(&terminal, overlay)
 }

@@ -120,7 +120,8 @@ krt -c other.toml        別の設定ファイルを使用
 | Ctrl+プラス、Ctrl+マイナス、Ctrl+0 | 文字サイズの変更 |
 | Shift+PageUp/PageDown/Home/End | スクロール |
 | Ctrl+Shift+F | 検索。Enter と ↑ で古い方へ、↓ で新しい方へ、Esc で終了 |
-| Ctrl+Shift+Space | vim のキーで選択。`h j k l w b e 0 $ gg G` で移動、`v`・`V`・Ctrl+V で選択、`y` でコピー、`/` と `n` で検索、Esc で終了 |
+| Ctrl+Shift+Space | vim のキーで選択。`h j k l w b e 0 $ gg G` で移動、`v`・`V`・Ctrl+V で選択、`y` でコピー、`/` と `n` で検索、Esc で終了。右上に現在のモードを表示 |
+| Ctrl+Shift+O | 画面内のアドレス、パス、コミットに文字を表示し、その文字を打つとアドレスは開き、それ以外はコピー。対象が多いと2文字になり、Esc で取り消し。表示と異なるアドレスは Enter で開く。選択中は `F` で同じ動作、`f` は常にコピー |
 | Ctrl+クリック | アドレスを開く（プログラムがマウスを使用中は Ctrl+Shift+クリック） |
 | ダブルクリック、トリプルクリック | 単語を選択、行を選択 |
 | Shift+マウス | プログラムがマウスを使用中でもテキストを選択 |

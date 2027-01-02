@@ -10,6 +10,7 @@ pub mod frame;
 pub mod geometry;
 pub mod graphics;
 pub mod input;
+pub mod labels;
 pub mod open;
 pub mod pty;
 pub mod render;

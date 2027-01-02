@@ -11,7 +11,8 @@ use super::text::linear;
 use crate::font::GlyphKey;
 use crate::geometry::Layout;
 use crate::graphics::{PLACEHOLDER, Picture, Pixels, Sampling};
-use crate::term::{Color, CursorShape, Flags, Place, Point, Span, Terminal};
+use crate::labels::Label;
+use crate::term::{Cell, Color, CursorShape, Flags, Place, Point, Span, Terminal};
 use crate::theme::Theme;
 
 /// A rectangle as the GPU sees it. Must match `Quad` in `text.wgsl`.
@@ -101,6 +102,10 @@ pub struct Overlay<'a> {
     pub link: Option<Span>,
     /// The cursor for selecting, instead of the one of the program.
     pub cursor: Option<Place>,
+    /// Names of what can be chosen, on top of it.
+    pub labels: &'a [Label<'a>],
+    /// What the keys do if they do not go to the program, for the upper right corner.
+    pub sign: &'a str,
 }
 
 impl<'a> Scene<'a> {
@@ -181,17 +186,35 @@ impl<'a> Scene<'a> {
             }
         };
         let block = shape == CursorShape::Block && overlay.focused;
+        let keys = keys(terminal, &overlay, layout, cursor, bar_row);
         for row in 0..size.rows().min(layout.size.rows()) {
             let line = terminal.view_line(row);
+            let here = keys.iter().filter(|key| key.at.row == row);
+            let hidden: Vec<_> = here.map(Key::cols).collect();
+            let labels = overlay.labels.iter();
+            let named = labels.filter(|label| (label.at.line..=label.end.line).contains(&line));
+            let named: Vec<_> = named.collect();
             let cells = &terminal.view_row(row).cells;
             for (col, cell) in cells.iter().enumerate().take(layout.size.cols()) {
                 if cell.flags.contains(Flags::WIDE_SPACER) {
+                    continue;
+                }
+                let end = col
+                    + if cell.flags.contains(Flags::WIDE) {
+                        2
+                    } else {
+                        1
+                    };
+                if hidden.iter().any(|key| key.start < end && col < key.end) {
                     continue;
                 }
                 let at = Point { row, col };
                 let on_cursor = block && overlay.preedit.is_empty() && cursor == Some(at);
                 let selected = terminal.is_selected(line, col);
                 let mut flags = cell.flags;
+                let place = Place { line, col };
+                let names = |label: &&Label<'_>| label.at <= place && place < label.end;
+                let named = named.iter().any(names);
                 if overlay.link.is_some_and(|span| span.contains(line, col)) {
                     flags.insert(Flags::UNDERLINE);
                 }
@@ -202,7 +225,13 @@ impl<'a> Scene<'a> {
                     fg: cell.fg,
                     bg: cell.bg,
                     flags,
-                    highlighted: on_cursor != selected,
+                    highlighted: on_cursor,
+                    selected,
+                    light: match named {
+                        _ if overlay.labels.is_empty() => Light::Usual,
+                        true => Light::Clear,
+                        false => Light::Faint,
+                    },
                 });
             }
         }
@@ -221,6 +250,13 @@ impl<'a> Scene<'a> {
                 builder.marks = marks;
             }
         }
+        // Above everything, like composed text.
+        let marks = std::mem::take(&mut builder.marks);
+        for key in &keys {
+            builder.key(key);
+        }
+        composed.append(&mut builder.marks);
+        builder.marks = marks;
         let mut quads = builder.areas;
         let areas = quads.len();
         quads.append(&mut builder.highlights);
@@ -289,6 +325,89 @@ fn pictures<'a>(terminal: &'a Terminal, layout: &Layout) -> Vec<ScenePicture<'a>
     pictures.into_iter().map(to_scene).collect()
 }
 
+/// Whether text in one colour can be read on the other one.
+fn differ(a: [u8; 3], b: [u8; 3]) -> bool {
+    let mut channels = a.into_iter().zip(b);
+    channels.any(|(a, b)| a.abs_diff(b) >= MIN_DIFFERENCE)
+}
+
+/// A colour between two, closer to the second one the larger the share is.
+fn mix(from: [u8; 3], to: [u8; 3], share: f32) -> [u8; 3] {
+    std::array::from_fn(|index| {
+        let (from, to) = (f32::from(from[index]), f32::from(to[index]));
+        (from + (to - from) * share).round() as u8
+    })
+}
+
+/// Letters that are not part of the text. It makes room for them.
+struct Key<'a> {
+    at: Point,
+    text: &'a str,
+    /// The first ones are less bright.
+    pressed: usize,
+}
+
+impl Key<'_> {
+    fn cols(&self) -> Range<usize> {
+        self.at.col..self.at.col + self.text.chars().count()
+    }
+}
+
+/// The labels, and the sign in the first row where it hides nothing important.
+fn keys<'a>(
+    terminal: &Terminal,
+    overlay: &Overlay<'a>,
+    layout: &Layout,
+    cursor: Option<Point>,
+    bar_row: Option<usize>,
+) -> Vec<Key<'a>> {
+    let cols = layout.size.cols();
+    let labels = overlay.labels.iter().filter_map(|label| {
+        let at = point_in_view(terminal, label.at)?;
+        let length = label.text.chars().count();
+        // Before what it names if there is room, and over its beginning otherwise.
+        let free = |cell: &&Cell| cell.c == ' ' && !cell.flags.contains(Flags::WIDE_SPACER);
+        let cells = &terminal.view_row(at.row).cells;
+        let before = cells.get(..at.col).unwrap_or_default();
+        let blank = before.iter().rev().take(length).take_while(free).count();
+        let col = (at.col - blank).min(cols.saturating_sub(length));
+        Some(Key {
+            at: Point { col, ..at },
+            text: label.text,
+            pressed: label.typed,
+        })
+    });
+    let mut keys: Vec<_> = labels.collect();
+
+    let length = overlay.sign.chars().count();
+    // One column stays free at the edge.
+    let Some(col) = cols.checked_sub(length + 1).filter(|_| length > 0) else {
+        return keys;
+    };
+    let taken = |row: usize| {
+        let line = terminal.view_line(row);
+        let named = |label: &Label<'_>| {
+            let end = Place {
+                line,
+                col: usize::MAX,
+            };
+            label.at <= end && Place { line, col } < label.end
+        };
+        bar_row == Some(row)
+            || cursor.is_some_and(|at| at.row == row && at.col + 1 >= col)
+            || overlay.labels.iter().any(named)
+    };
+    let mut rows = 0..terminal.size().rows().min(layout.size.rows());
+    if let Some(row) = rows.find(|row| !taken(*row)) {
+        keys.push(Key {
+            at: Point { row, col },
+            text: overlay.sign,
+            pressed: 0,
+        });
+    }
+    keys
+}
+
 /// Where a place is in the view, if it is.
 fn point_in_view(terminal: &Terminal, place: Place) -> Option<Point> {
     let row = place.line.checked_sub(terminal.view_line(0))?;
@@ -321,6 +440,22 @@ const COLORED: u8 = 85;
 const SHADED: u8 = 170;
 const FILLED: u8 = 255;
 
+/// How much of its light everything without a label keeps while something has one.
+const FAINT: f32 = 0.45;
+/// How much light is behind selected text.
+const SELECTED: f32 = 0.14;
+/// Less difference between text and its background is hard to see.
+const MIN_DIFFERENCE: u8 = 70;
+
+/// How a cell looks while something has a label.
+enum Light {
+    Usual,
+    /// It has none.
+    Faint,
+    /// It has one, so it must be possible to read it.
+    Clear,
+}
+
 /// One cell to draw.
 struct Glyphic<M> {
     at: Point,
@@ -329,7 +464,10 @@ struct Glyphic<M> {
     fg: Color,
     bg: Color,
     flags: Flags,
+    /// At the cursor.
     highlighted: bool,
+    selected: bool,
+    light: Light,
 }
 
 struct Builder<'a> {
@@ -346,18 +484,39 @@ struct Builder<'a> {
 
 impl Builder<'_> {
     fn cell(&mut self, cell: Glyphic<impl Iterator<Item = char>>) {
-        let paint = self
-            .theme
-            .paint(cell.fg, cell.bg, cell.flags, cell.highlighted);
+        let theme = self.theme;
+        let mut paint = theme.paint(cell.fg, cell.bg, cell.flags, cell.highlighted);
+        match cell.light {
+            Light::Usual => {}
+            Light::Faint => {
+                paint.fg = mix(self.background, paint.fg, FAINT);
+                paint.bg = mix(self.background, paint.bg, FAINT);
+            }
+            Light::Clear => {
+                if !differ(paint.fg, paint.bg) {
+                    let plain = Flags::default();
+                    paint = theme.paint(Color::Default, Color::Default, plain, false);
+                }
+            }
+        }
+        let selected = cell.selected && !cell.highlighted;
+        if selected {
+            // Many lines in reverse would be too bright.
+            let light = self.cursor_color();
+            paint.bg = mix(self.background, light, SELECTED);
+            if !differ(paint.fg, paint.bg) {
+                paint.fg = light;
+            }
+        }
+        let above = cell.highlighted || selected;
         let (x, y) = self.layout.cell_origin(cell.at);
         let wide = cell.flags.contains(Flags::WIDE);
         let width = self.layout.cell.0 * if wide { 2 } else { 1 };
         // On transparent glass black is a colour too, if the program asked for it.
         let swapped = cell.flags.contains(Flags::INVERSE) != cell.highlighted;
         let chosen = swapped || cell.bg != Color::Default;
-        if paint.bg != self.background || cell.highlighted || (chosen && self.theme.opacity() < 1.0)
-        {
-            self.area(x, y, width, paint.bg, cell.highlighted);
+        if paint.bg != self.background || above || (chosen && self.theme.opacity() < 1.0) {
+            self.area(x, y, width, paint.bg, above);
         }
         if cell.flags.contains(Flags::HIDDEN) || cell.c == PLACEHOLDER {
             return;
@@ -437,6 +596,26 @@ impl Builder<'_> {
         self.marks.push(filled(x, y, width, height, color));
     }
 
+    /// Letters that shine more than others.
+    fn key(&mut self, key: &Key<'_>) {
+        let cell_w = self.layout.cell.0;
+        let (x, y) = self.layout.cell_origin(key.at);
+        let light = self.cursor_color();
+        // Phosphor that gets much more than usual looks almost white.
+        let hot = mix(light, [255; 3], 0.55);
+        for (index, c) in key.text.chars().enumerate() {
+            let glyph = GlyphKey {
+                c: c.to_ascii_uppercase(),
+                bold: true,
+                italic: false,
+                wide: false,
+            };
+            let color = if index < key.pressed { light } else { hot };
+            let x = x + index as u32 * cell_w;
+            self.glyph(x, y, glyph, color);
+        }
+    }
+
     fn cursor_color(&self) -> [u8; 3] {
         self.theme
             .paint(Color::Default, Color::Default, Flags::default(), false)
@@ -489,6 +668,7 @@ impl Builder<'_> {
                     flags.insert(Flags::WIDE);
                 }
                 self.cell(Glyphic {
+                    light: Light::Usual,
                     at: Point { row, col },
                     c,
                     marks: std::iter::empty(),
@@ -496,6 +676,7 @@ impl Builder<'_> {
                     bg: Color::Default,
                     flags,
                     highlighted: false,
+                    selected: false,
                 });
                 col += width;
             } else {
@@ -527,6 +708,7 @@ impl Builder<'_> {
             let (w, h) = (self.layout.cell.0 * width as u32, self.layout.cell.1);
             self.rect(x, y, w, h, self.background);
             self.cell(Glyphic {
+                light: Light::Usual,
                 at: cell_at,
                 c,
                 marks: std::iter::empty(),
@@ -534,6 +716,7 @@ impl Builder<'_> {
                 bg: Color::Default,
                 flags,
                 highlighted: false,
+                selected: false,
             });
             col += width;
         }

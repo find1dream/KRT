@@ -10,6 +10,7 @@ use std::time::Duration;
 use krt::config::Config;
 use krt::font::Fonts;
 use krt::geometry::Layout;
+use krt::labels::Labels;
 use krt::render::{Glyphs, Gpu, Moment, Offscreen, Overlay, Renderer, Scene};
 use krt::term::{Size, Terminal};
 use krt::theme::Theme;
@@ -46,12 +47,17 @@ fn main() -> anyhow::Result<()> {
         surface,
         config.active_effects(false),
     );
+    // With "labels" as the second argument they are shown.
+    let labels = Labels::new(&terminal, false).filter(|_| std::env::args().nth(2).is_some());
+    let labels: Vec<_> = labels.iter().flat_map(Labels::visible).collect();
     let overlay = Overlay {
         focused: true,
         preedit: "",
         bar: "",
         link: None,
         cursor: None,
+        labels: &labels,
+        sign: if labels.is_empty() { "" } else { "↓ COPY" },
     };
     loop {
         let scene = Scene::build(&terminal, overlay, &theme, &layout, &mut glyphs);

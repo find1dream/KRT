@@ -245,3 +245,23 @@
 71. **A line that leaves the screen is copied to a place of exactly its size.** Shortening it where it
     was left pieces of memory that nothing else could use: a million lines of 47 characters in 100
     columns took 2334 MB and now take 1113 MB, and printing them takes 0.90 s instead of 1.18 s.
+72. **Labels work as in Vimium, as the user asked,** so `f` and `F` no longer look for a character;
+    `t` and `T` still do. What is furthest down gets the letters that are easiest to reach. An
+    address opens at once only if it is what the text shows. Otherwise the cursor goes there,
+    the bar says where it leads, and Enter opens it (63). An address
+    also needs Enter if it is not completely in view, if parts of it are hidden or have another
+    colour or marks, or if there are pictures. Only what was in a picture on the screen with its
+    label can be chosen, and it is what was shown that opens, whatever came later. When output replaces
+    everything that had a label, keys are still taken until Escape, as the next letter may be on
+    its way, and a key that is held never goes on into the program. Paths are words with a slash; whether they exist is not checked, as
+    they may be on another computer.
+73. **Labels are letters that shine more than the rest.** The user wanted neither the yellow patches of
+    Vimium nor any other background. They are only almost white, as phosphor that gets too
+    much. Everything that has no label gets darker, and the text below a label is left
+    out. They stand before what they name if there is space, and cover the beginning otherwise.
+74. **`f` copies and `F` opens, and a sign shows the mode,** both as the user asked. The sign looks
+    the same, in the upper right corner: ◆ VIM, ► VISUAL, ≡ LINE, ■ BLOCK, ↓ COPY, ↗ OPEN, all in the font that
+    comes with KRT. It moves down a row instead of hiding the cursor, the bar or something with a
+    label. Ctrl+Shift+O still opens, so that both take one step.
+75. **Selected text has a little light behind it and keeps its colour.** In reverse, as it was, many
+    lines were far too bright, which the user noticed. The cursor stays in reverse.

@@ -71,6 +71,8 @@ pub enum Shortcut {
     Search,
     /// Move and select with the keyboard, or stop that.
     Select,
+    /// Choose something in the view by its label.
+    Labels,
 }
 
 impl Shortcut {
@@ -108,6 +110,7 @@ pub fn shortcut(key: Key<'_>, mods: Modifiers, alternate: bool) -> Option<Shortc
             "V" | "v" if shift => Some(Shortcut::Paste),
             "F" | "f" if shift => Some(Shortcut::Search),
             " " if shift => Some(Shortcut::Select),
+            "O" | "o" if shift => Some(Shortcut::Labels),
             "+" | "=" => Some(Shortcut::ZoomIn),
             "-" if !shift => Some(Shortcut::ZoomOut),
             "0" => Some(Shortcut::ZoomReset),
@@ -305,6 +308,8 @@ mod tests {
         assert_eq!(text("f", CTRL), None);
         assert_eq!(text(" ", CTRL_SHIFT), Some(Shortcut::Select));
         assert_eq!(text(" ", CTRL), None);
+        assert_eq!(text("O", CTRL_SHIFT), Some(Shortcut::Labels));
+        assert_eq!(text("o", CTRL), None);
         assert_eq!(text("+", CTRL_SHIFT), Some(Shortcut::ZoomIn));
         assert_eq!(text("_", CTRL_SHIFT), None);
         assert_eq!(text("0", NONE), None);

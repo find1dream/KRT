@@ -228,7 +228,8 @@ Agreed with the user on 2027-01-02. Selecting comes first, as it was asked for i
 - [x] 24. **Selecting with the keyboard.** Ctrl+Shift+Space as in Alacritty, then the keys of
   vim: moving, `v`, `V`, Ctrl+V, `y`, `/`, `?`, `n`, `N`.
 - [x] 25. **Shortcuts of your own** in the configuration.
-- [ ] 26. **Labels** for addresses, paths and commits in the view, to copy them with a key.
+- [x] 26. **Labels** for addresses, paths and commits in the view, as in Vimium: `f` copies,
+  `F` opens addresses and copies the rest, and so does Ctrl+Shift+O without the mode.
 - [ ] 27. **Emoji made of several characters** as one, with the width programs expect.
 - [ ] 28. **Sound**: switching on, a hum and keys, made by the program, off by default.
 - [ ] 29. **A manual.** One page per topic for people who use KRT: first steps, selecting and

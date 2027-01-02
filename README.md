@@ -120,7 +120,8 @@ A banner greets you for a second when KRT starts a shell; any key skips it.
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0 | Text size |
 | Shift+PageUp/PageDown/Home/End | Scroll |
 | Ctrl+Shift+F | Search; Enter and Up go to older matches, Down to newer ones, Esc ends it |
-| Ctrl+Shift+Space | Select with the keys of vim: move with `h j k l w b e 0 $ gg G`, select with `v`, `V` or Ctrl+V, copy with `y`, search with `/` and `n`; Esc ends it |
+| Ctrl+Shift+Space | Select with the keys of vim: move with `h j k l w b e 0 $ gg G`, select with `v`, `V` or Ctrl+V, copy with `y`, search with `/` and `n`; Esc ends it. The upper right corner shows the mode |
+| Ctrl+Shift+O | Put a letter on every address, path and commit in view: typing it opens the address or copies the rest. Some have two letters, Esc cancels, and an address that the text does not show needs Enter. While selecting, `F` does the same and `f` always copies |
 | Ctrl+click | Open an address (Ctrl+Shift+click while a program uses the mouse) |
 | Double click, triple click | Select a word, a line |
 | Shift+mouse | Select text while a program uses the mouse |
