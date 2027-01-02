@@ -69,12 +69,16 @@ Fast output means up to 200 lines per second. KRT limits how often it draws, whi
 can need less than a terminal without effects. Measured with Alacritty 0.17.0 on a GeForce RTX
 5080 and a 3440x1440 monitor at 120 Hz under niri, one run of about 7 seconds each, while
 another program also used the GPU: read the numbers as orders of magnitude. Watts were not
-measured.
+measured. The numbers are those of version 0.1.0.
 
 ## Install
 
-KRT runs on Linux with Wayland or X11 and needs a Vulkan driver. There are no ready-made
-downloads yet.
+KRT runs on Linux with Wayland or X11 and needs a Vulkan driver.
+
+For x86_64, the [latest release](https://github.com/find1dream/KRT/releases/latest) has an archive
+with the program, its desktop entry and an example configuration. It needs glibc 2.36 or newer, as
+in Debian 12 or Ubuntu 24.04, and the libraries of the desktop: Wayland or X11, xkbcommon and the
+Vulkan loader.
 
 With Nix (flakes enabled):
 
@@ -180,7 +184,7 @@ window-rule {
 
 ## Limits
 
-KRT is young: version 0.1.0. It has no tabs or splits (use tmux), ligatures, sixel
+KRT is young: version 0.2.0. It has no tabs or splits (use tmux), ligatures, sixel
 images or blinking text, and emoji made of several characters, such as flags, are shown as their
 parts. Windows and macOS are not
 supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.

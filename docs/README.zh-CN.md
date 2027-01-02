@@ -64,11 +64,15 @@ KRT 是一个用 Rust 编写的复古 CRT 终端，有着温暖的荧光。它�
 
 “快速输出”指每秒最多 200 行。KRT 会限制绘制频率，所以开销有时比没有特效的终端还低。测试环境：
 Alacritty 0.17.0，GeForce RTX 5080，3440x1440、120 Hz 显示器，niri 桌面；每项只测一次，约 7 秒，期间
-有其他程序也在使用显卡，因此数字只适合看量级。没有测量实际瓦数。
+有其他程序也在使用显卡，因此数字只适合看量级。没有测量实际瓦数。以上是 0.1.0 版的数据。
 
 ## 安装
 
-KRT 运行在使用 Wayland 或 X11 的 Linux 上，需要 Vulkan 驱动。目前还没有现成的下载包。
+KRT 运行在使用 Wayland 或 X11 的 Linux 上，需要 Vulkan 驱动。
+
+x86_64 可以从[最新版本](https://github.com/find1dream/KRT/releases/latest)下载压缩包，里面有程序、桌面菜单项和
+配置示例。需要 glibc 2.36 或更新版本（如 Debian 12、Ubuntu 24.04），以及桌面环境的库：Wayland 或 X11、
+xkbcommon 和 Vulkan loader。
 
 使用 Nix（需启用 flakes）：
 
@@ -166,7 +170,7 @@ window-rule {
 
 ## 已知限制
 
-KRT 还很年轻，目前是 0.1.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、Sixel 图片和闪烁文字，国旗这类由多个字符组成的表情会拆开显示，也不支持 Windows 和 macOS。较小的取舍见
+KRT 还很年轻，目前是 0.2.0 版。它没有标签页和分屏（可以用 tmux），不支持连字、Sixel 图片和闪烁文字，国旗这类由多个字符组成的表情会拆开显示，也不支持 Windows 和 macOS。较小的取舍见
 [`DECISIONS.md`](DECISIONS.md)（英文）。
 
 需要诊断信息时，设置环境变量 `KRT_LOG=krt=debug`。日志不会包含终端内容。
