@@ -9,6 +9,16 @@ pub enum SelectionKind {
     Character,
     Word,
     Line,
+    /// The same columns in each line.
+    Block,
+}
+
+/// A cell in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    /// Stable line number, see [`super::Terminal::view_line`].
+    pub line: u64,
+    pub col: usize,
 }
 
 /// A mouse position in the text.
@@ -65,6 +75,26 @@ impl Selection {
         Self::new(self.kind, self.start, end, grid)
     }
 
+    /// The first and last column of a block.
+    fn columns(&self) -> Option<(usize, usize)> {
+        let (a, b) = (self.start.col, self.end.col);
+        (self.kind == SelectionKind::Block).then_some((a.min(b), a.max(b)))
+    }
+
+    /// Two selections with the same value here cover the same cells.
+    pub fn cells(&self) -> (Option<Span>, Option<(usize, usize)>) {
+        (self.span, self.columns())
+    }
+
+    pub fn contains(&self, line: u64, col: usize) -> bool {
+        self.span.is_some_and(|span| match self.columns() {
+            Some((first, last)) => {
+                (span.start.0..=span.end.0).contains(&line) && (first..=last).contains(&col)
+            }
+            None => span.contains(line, col),
+        })
+    }
+
     /// The selected cells, or nothing if the selection is empty.
     pub fn span(&self) -> Option<Span> {
         self.span
@@ -96,6 +126,11 @@ impl Selection {
                     end: (last.line, boundary(last)),
                 }
             }
+            // Everything between its corners; the columns are looked at separately.
+            SelectionKind::Block => Span {
+                start: (first.line, first.col.min(last.col)),
+                end: (last.line, first.col.max(last.col) + 1),
+            },
             SelectionKind::Word => Span {
                 start: word_start(grid, first.line, first.col),
                 end: word_end(grid, last.line, last.col),
@@ -120,6 +155,9 @@ impl Selection {
 
     pub fn text(&self, grid: &Grid) -> Option<String> {
         let span = self.span?;
+        if let Some((first, last)) = self.columns() {
+            return block_text(grid, span, first, last);
+        }
         let mut out = String::new();
         for line in span.start.0..=span.end.0 {
             let from = if line == span.start.0 {
@@ -152,6 +190,24 @@ impl Selection {
         }
         (!out.is_empty()).then_some(out)
     }
+}
+
+fn block_text(grid: &Grid, span: Span, first: usize, last: usize) -> Option<String> {
+    let mut out = String::new();
+    for line in span.start.0..=span.end.0 {
+        if line > span.start.0 {
+            out.push('\n');
+        }
+        let Some(row) = grid.line(line) else {
+            continue;
+        };
+        let end = (last + 1).min(row.cells.len());
+        let start = out.len();
+        super::push_text(&row.cells[first.min(end)..end], &mut out);
+        let kept = out[start..].trim_end_matches(' ').len();
+        out.truncate(start + kept);
+    }
+    (!out.trim_matches('\n').is_empty()).then_some(out)
 }
 
 fn continues(grid: &Grid, line: u64) -> bool {

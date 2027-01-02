@@ -80,6 +80,29 @@ xdotool click 1
 sleep 0.5
 xdotool keyup ctrl
 [ "$(cat /tmp/opened)" = "https://example.org/page" ] || { echo "FAILED: the address was not opened once"; failed=1; }
+# Also while the keyboard selects, whatever is at its cursor.
+: > /tmp/opened
+xdotool key --clearmodifiers ctrl+shift+space
+sleep 0.3
+xdotool keydown ctrl
+sleep 0.5
+xdotool click 1
+sleep 0.5
+xdotool keyup ctrl
+[ "$(cat /tmp/opened)" = "https://example.org/page" ] || { echo "FAILED: a click does not open the address while selecting"; failed=1; }
+# Also right after a search that found nothing.
+: > /tmp/opened
+xdotool key --clearmodifiers ctrl+shift+space
+sleep 0.3
+xdotool type '?absent'
+xdotool key Return
+sleep 0.5
+xdotool keydown ctrl
+sleep 0.5
+xdotool click 1
+sleep 0.5
+xdotool keyup ctrl
+[ "$(cat /tmp/opened)" = "https://example.org/page" ] || { echo "FAILED: a click does not open the address after a search in vain"; failed=1; }
 kill $pid
 
 # A link that changes between two pictures does not open, and the search bar does not hide where

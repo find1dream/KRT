@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
         preedit: "",
         bar: "",
         link: None,
+        cursor: None,
     };
     loop {
         let scene = Scene::build(&terminal, overlay, &theme, &layout, &mut glyphs);

@@ -1,6 +1,7 @@
 //! Turns user input into the bytes a program expects. Nothing here depends on the window
 //! system.
 
+pub mod bindings;
 pub mod ime;
 pub mod keyboard;
 pub mod mouse;

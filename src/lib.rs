@@ -13,6 +13,7 @@ pub mod input;
 pub mod open;
 pub mod pty;
 pub mod render;
+pub mod select;
 pub mod session;
 pub mod term;
 pub mod theme;

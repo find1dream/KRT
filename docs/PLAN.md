@@ -220,3 +220,17 @@ reflow with the text. Images pass through the phosphor and the CRT effects like 
 
 - [x] 23. **Archives to download.** A tag `v*` makes a draft release with a program that runs on
   distributions with glibc 2.36 or newer. Publishing it, AUR and nixpkgs are up to the user.
+
+## Version 3
+
+Agreed with the user on 2027-01-02. Selecting comes first, as it was asked for in detail.
+
+- [x] 24. **Selecting with the keyboard.** Ctrl+Shift+Space as in Alacritty, then the keys of
+  vim: moving, `v`, `V`, Ctrl+V, `y`, `/`, `?`, `n`, `N`.
+- [x] 25. **Shortcuts of your own** in the configuration.
+- [ ] 26. **Labels** for addresses, paths and commits in the view, to copy them with a key.
+- [ ] 27. **Emoji made of several characters** as one, with the width programs expect.
+- [ ] 28. **Sound**: switching on, a hum and keys, made by the program, off by default.
+- [ ] 29. **A manual.** One page per topic for people who use KRT: first steps, selecting and
+  searching, images, looks, every setting, shortcuts, problems. English, Chinese and Japanese;
+  Markdown in the repository that GitHub Pages shows as a site. The README becomes shorter.

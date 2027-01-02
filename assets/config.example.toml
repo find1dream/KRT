@@ -56,3 +56,14 @@ mask = 0
 # These two are animated and redraw the screen all the time.
 noise = 0
 flicker = 0
+
+# More shortcuts, and "none" to leave a key to programs. The usual ones stay otherwise.
+# Modifiers are ctrl, alt and shift. Keys are characters, f1 to f12, space, plus, enter, tab,
+# backspace, escape, up, down, left, right, home, end, insert, delete, pageup and pagedown.
+# Write the character that appears, so ctrl+@ and not ctrl+shift+2, and Latin letters also for
+# keyboards with others. Keys that only add an accent to the next letter do not work.
+# Actions: copy, paste, search, select, zoom-in, zoom-out, zoom-reset, page-up, page-down, top,
+# bottom, none.
+[keys]
+# "alt+c" = "copy"
+# "ctrl+shift+f" = "none"

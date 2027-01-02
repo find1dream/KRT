@@ -11,7 +11,7 @@ use super::text::linear;
 use crate::font::GlyphKey;
 use crate::geometry::Layout;
 use crate::graphics::{PLACEHOLDER, Picture, Pixels, Sampling};
-use crate::term::{Color, CursorShape, Flags, Point, Span, Terminal};
+use crate::term::{Color, CursorShape, Flags, Place, Point, Span, Terminal};
 use crate::theme::Theme;
 
 /// A rectangle as the GPU sees it. Must match `Quad` in `text.wgsl`.
@@ -99,6 +99,8 @@ pub struct Overlay<'a> {
     pub bar: &'a str,
     /// Cells of a link the user may open.
     pub link: Option<Span>,
+    /// The cursor for selecting, instead of the one of the program.
+    pub cursor: Option<Place>,
 }
 
 impl<'a> Scene<'a> {
@@ -170,9 +172,15 @@ impl<'a> Scene<'a> {
         }
         let mut composed = Vec::new();
         // Composing needs to be seen even if the program hides the cursor.
-        let cursor = cursor_in_view(terminal)
-            .filter(|_| terminal.modes().cursor_visible || !overlay.preedit.is_empty());
-        let block = terminal.cursor_shape() == CursorShape::Block && overlay.focused;
+        let (cursor, shape) = match overlay.cursor {
+            Some(place) => (point_in_view(terminal, place), CursorShape::Block),
+            None => {
+                let shown = terminal.modes().cursor_visible || !overlay.preedit.is_empty();
+                let cursor = cursor_in_view(terminal).filter(|_| shown);
+                (cursor, terminal.cursor_shape())
+            }
+        };
+        let block = shape == CursorShape::Block && overlay.focused;
         for row in 0..size.rows().min(layout.size.rows()) {
             let line = terminal.view_line(row);
             let cells = &terminal.view_row(row).cells;
@@ -182,7 +190,7 @@ impl<'a> Scene<'a> {
                 }
                 let at = Point { row, col };
                 let on_cursor = block && overlay.preedit.is_empty() && cursor == Some(at);
-                let selected = selection.is_some_and(|span| span.contains(line, col));
+                let selected = terminal.is_selected(line, col);
                 let mut flags = cell.flags;
                 if overlay.link.is_some_and(|span| span.contains(line, col)) {
                     flags.insert(Flags::UNDERLINE);
@@ -201,7 +209,7 @@ impl<'a> Scene<'a> {
         if let Some(at) = cursor {
             if overlay.preedit.is_empty() {
                 if !block {
-                    builder.cursor(at, terminal.cursor_shape(), overlay.focused);
+                    builder.cursor(at, shape, overlay.focused);
                 } else if terminal.view_row(at.row).cells.len() <= at.col {
                     builder.filled_cursor(at);
                 }
@@ -279,6 +287,16 @@ fn pictures<'a>(terminal: &'a Terminal, layout: &Layout) -> Vec<ScenePicture<'a>
         }
     };
     pictures.into_iter().map(to_scene).collect()
+}
+
+/// Where a place is in the view, if it is.
+fn point_in_view(terminal: &Terminal, place: Place) -> Option<Point> {
+    let row = place.line.checked_sub(terminal.view_line(0))?;
+    let row = usize::try_from(row).ok()?;
+    (row < terminal.size().rows()).then_some(Point {
+        row,
+        col: place.col,
+    })
 }
 
 /// Cursor cell within the view, unless it is scrolled out.

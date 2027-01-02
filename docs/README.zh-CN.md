@@ -113,9 +113,12 @@ KRT 启动 shell 时会显示约一秒的开机画面，按任意键可以跳过
 | Ctrl+加号、Ctrl+减号、Ctrl+0 | 调整字号 |
 | Shift+PageUp/PageDown/Home/End | 滚动 |
 | Ctrl+Shift+F | 搜索；回车和 ↑ 找更早的，↓ 找更新的，Esc 结束 |
+| Ctrl+Shift+Space | 用 vim 按键选择：`h j k l w b e 0 $ gg G` 移动，`v`、`V`、Ctrl+V 选择，`y` 复制，`/` 和 `n` 搜索，Esc 结束 |
 | Ctrl+单击 | 打开网址（程序占用鼠标时用 Ctrl+Shift+单击） |
 | 双击、三击 | 选中一个词、一行 |
 | Shift+鼠标 | 在程序占用鼠标时选择文本 |
+
+快捷键可以自定义，见配置示例中的 `[keys]`。
 
 ## 配置
 

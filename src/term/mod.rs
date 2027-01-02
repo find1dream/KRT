@@ -14,7 +14,7 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ pub use link::Link;
 use search::Progress;
 pub use search::{Search, Seek};
 use selection::Selection;
-pub use selection::{Anchor, SelectionKind, Span};
+pub use selection::{Anchor, Place, SelectionKind, Span};
 
 use crate::graphics::{Canvas, Graphics, PLACEHOLDER, Picture, placeholder};
 use crate::vt::{Action, Csi, Params, Parser};
@@ -254,7 +254,13 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, size: Size) {
-        self.state.resize(size);
+        self.resize_with(size, []);
+    }
+
+    /// Also changes places so that they stay with their text.
+    pub fn resize_with<'a>(&mut self, size: Size, places: impl IntoIterator<Item = &'a mut Place>) {
+        let mut places: Vec<&mut Place> = places.into_iter().collect();
+        self.state.resize(size, &mut places);
     }
 
     /// Tells programs that ask how many pixels a cell has.
@@ -356,6 +362,39 @@ impl Terminal {
             .unwrap_or(&EMPTY)
     }
 
+    /// The stable numbers of all lines there are.
+    pub fn lines(&self) -> RangeInclusive<u64> {
+        let grid = &self.state.screen().grid;
+        grid.first_line()..=grid.last_line()
+    }
+
+    /// The line with a stable number, if there is one.
+    pub fn line(&self, number: u64) -> Option<&Row> {
+        self.state.screen().grid.line(number)
+    }
+
+    /// Where the cursor is, or the nearest place that is in the view.
+    pub fn place_in_view(&self) -> Place {
+        let cursor = self.cursor();
+        let row = cursor.row.saturating_add(self.view_offset());
+        Place {
+            line: self.view_line(row.min(self.size().rows() - 1)),
+            col: cursor.col.min(self.size().cols() - 1),
+        }
+    }
+
+    /// Scrolls no further than needed to have this line in the view.
+    pub fn show_line(&mut self, line: u64) {
+        let top = self.view_line(0);
+        let bottom = self.view_line(self.size().rows() - 1);
+        let rows = if line < top {
+            isize::try_from(top - line).unwrap_or(isize::MAX)
+        } else {
+            isize::try_from(line.saturating_sub(bottom)).map_or(isize::MIN, |rows| -rows)
+        };
+        self.scroll_view(rows);
+    }
+
     /// Stable line number of view row `row`.
     pub fn view_line(&self, row: usize) -> u64 {
         self.state.screen().grid.line_number(row) - self.state.view_offset as u64
@@ -394,6 +433,41 @@ impl Terminal {
         }
     }
 
+    /// Selects everything between two places, including both.
+    pub fn select_between(&mut self, kind: SelectionKind, from: Place, to: Place) {
+        let (first, last) = if from <= to { (from, to) } else { (to, from) };
+        // A mouse is never in the right half of a wide character, but here all of it counts.
+        let wide = self.line(last.line).and_then(|row| row.cells.get(last.col));
+        let wide = wide.is_some_and(|cell| cell.flags.contains(Flags::WIDE));
+        let last = Place {
+            col: last.col + usize::from(wide),
+            ..last
+        };
+        let anchor = |place: Place, right_half| Anchor {
+            line: place.line,
+            col: place.col,
+            right_half,
+        };
+        let grid = &self.state.screen().grid;
+        let selection = Selection::new(kind, anchor(first, false), anchor(last, true), grid);
+        let same = |old: &Selection| old.cells() == selection.cells();
+        if !self.state.selection.as_ref().is_some_and(same) {
+            self.state.selection = Some(selection);
+            self.state.dirty = true;
+        }
+    }
+
+    /// Programs end a selection by changing its text.
+    pub fn has_selection(&self) -> bool {
+        self.state.selection.is_some()
+    }
+
+    /// Whether the cell in this line is selected.
+    pub fn is_selected(&self, line: u64, col: usize) -> bool {
+        let selection = self.state.selection.as_ref();
+        selection.is_some_and(|selection| selection.contains(line, col))
+    }
+
     /// The address at a cell of the view that can be opened.
     pub fn link_at(&self, at: Point) -> Option<Link> {
         link::at(&self.state.screen().grid, self.view_line(at.row), at.col)
@@ -411,6 +485,11 @@ impl Terminal {
             None => (self.view_line(self.size().rows() - 1), usize::MAX - 1),
         };
         Search::new(&self.state.screen().grid, text, from, seek)
+    }
+
+    /// Begins to look for the next place with `text` from a certain one on.
+    pub fn start_search_at(&self, text: &str, from: Place, seek: Seek) -> Search {
+        Search::new(&self.state.screen().grid, text, (from.line, from.col), seek)
     }
 
     /// Looks further, until `until` at the latest. Selects what was found and brings it into
@@ -582,16 +661,23 @@ impl State {
         self.screen_mut().grid.row_mut(row)
     }
 
-    fn resize(&mut self, size: Size) {
+    fn resize(&mut self, size: Size, places: &mut [&mut Place]) {
         if size == self.size {
             return;
         }
         let primary = &mut self.primary;
         let mut anchors = self.graphics.anchors();
+        let images = anchors.len();
+        if !self.on_alternate {
+            anchors.extend(places.iter().map(|place| (place.line, place.col)));
+        }
         let at = primary
             .grid
             .reflow(size, primary.cursor.insertion(), &mut anchors);
         primary.cursor.insert_at(at, size);
+        for (place, (line, col)) in places.iter_mut().zip(anchors.drain(images..)) {
+            **place = Place { line, col };
+        }
         let grid = &primary.grid;
         if !anchors.is_empty() {
             let text = grid.lines_with_text();
@@ -603,7 +689,15 @@ impl State {
         }
         self.graphics.forget_before(false, grid.first_line());
         let alternate = &mut self.alternate;
-        let at = alternate.grid.crop(size, alternate.cursor.insertion());
+        let old = alternate.cursor.insertion();
+        let at = alternate.grid.crop(size, old);
+        if self.on_alternate {
+            // Rows at the top are gone.
+            let gone = (old.row - at.row) as u64;
+            for place in places.iter_mut() {
+                place.line = place.line.saturating_sub(gone);
+            }
+        }
         alternate.cursor.insert_at(at, size);
         for screen in [&mut self.primary, &mut self.alternate] {
             let mut at = screen.saved.insertion();

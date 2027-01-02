@@ -78,7 +78,7 @@ fn input_and_queries_are_answered() {
 #[test]
 fn resize_reaches_the_program() {
     let mut session = start("read _; stty size");
-    session.fit(Size::new(90, 20), (0, 0));
+    session.fit(Size::new(90, 20), (0, 0), []);
     session.write(b"\n".to_vec());
     finish(&mut session);
     assert!(session.terminal.screen_text().ends_with("20 90"));
@@ -269,7 +269,7 @@ fn programs_see_the_size_in_pixels() {
     let mut session = start(
         r#"read _; perl -e 'ioctl(STDIN, 0x5413, $w = ""); print "<", join(" ", unpack("S4", $w)), ">"'"#,
     );
-    session.fit(Size::new(90, 20), (11, 21));
+    session.fit(Size::new(90, 20), (11, 21), []);
     session.write(b"\n".to_vec());
     finish(&mut session);
     let text = session.terminal.screen_text();

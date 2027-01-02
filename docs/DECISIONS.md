@@ -229,3 +229,19 @@
     cursor is, its answer caused the next picture, and a resting window with the focus was drawn
     120 times per second. Version 0.1.0 has this mistake. The containers have no input method, so
     the window tests cannot show it; it was measured on a desktop with fcitx before and after.
+69. **Selecting with the keyboard follows Alacritty and vim.** Ctrl+Shift+Space starts and ends it,
+    `y` copies and stays, Escape first ends the selection and then the mode. Words also end
+    where Chinese and Japanese change the script, as they have no spaces. The input method is
+    off meanwhile, as it would take the letters, and on again while text to search for is typed.
+    Output goes on below, but the text at the cursor stays in view. Pasting, or selecting with
+    the mouse, ends the mode. Enter opens an address only if the bar shows where it leads, as with
+    the pointer (63). Keys typed while a search goes on wait for its end, as they are meant for the
+    place of the match. What is selected stays with its text when the size changes, and ends
+    when a program replaces the text. One key looks at 100,000 characters at most.
+70. **Chosen shortcuts add to the usual ones.** A table from keys to actions, as in the request;
+    `none` gives a key back to programs. Keys that are needed for typing are refused, so that a
+    mistake cannot lock anybody out. For signs Shift does not matter unless it is written, as it
+    depends on the keyboard whether they need it.
+71. **A line that leaves the screen is copied to a place of exactly its size.** Shortening it where it
+    was left pieces of memory that nothing else could use: a million lines of 47 characters in 100
+    columns took 2334 MB and now take 1113 MB, and printing them takes 0.90 s instead of 1.18 s.

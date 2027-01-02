@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::input::bindings::Bindings;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read {}", path.display())]
@@ -193,6 +195,8 @@ pub struct Config {
     pub window: WindowConfig,
     pub font: FontConfig,
     pub screen: ScreenConfig,
+    /// Shortcuts besides the usual ones.
+    pub keys: Bindings,
     pub effects: Effects,
 }
 
@@ -209,6 +213,7 @@ impl Default for Config {
             font: FontConfig::default(),
             screen: ScreenConfig::default(),
             effects: Effects::default(),
+            keys: Bindings::default(),
         }
     }
 }
@@ -475,6 +480,19 @@ mod tests {
     fn example_file_shows_the_defaults() {
         let example = include_str!("../assets/config.example.toml");
         assert_eq!(parse(example).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn shortcuts_are_read_and_mistakes_have_a_line() {
+        let config = parse("[keys]\n'alt+c' = 'copy'\n").unwrap();
+        assert_ne!(config.keys, Bindings::default());
+        for toml in [
+            "[keys]\n'alt+c' = 'copy'\n'a' = 'paste'\n",
+            "[keys]\n\n'alt+c' = 'jump'\n",
+        ] {
+            let error = parse(toml).unwrap_err().to_string();
+            assert!(error.contains(":3:"), "{error}");
+        }
     }
 
     #[test]

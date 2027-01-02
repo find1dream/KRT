@@ -97,6 +97,44 @@ kill $pid
 wait $pid || true
 [ "$(cat /tmp/searched)" = "typed" ] || fail "the program got what was searched for"
 
+# The keyboard selects text, and none of that reaches the program.
+"$krt" -e sh -c 'echo "first line"; echo "second line"; exec cat > /tmp/selected' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl
+wtype -s 300 'kk0wv$'
+sleep 0.5
+grim "$out/select.png"
+wtype -s 300 'y'
+sleep 1
+[ "$(timeout 5 wl-paste -n)" = "line" ] || fail "the keyboard selects something else: $(wl-paste -n)"
+wtype -s 300 '/sec' -k Return 'vey'
+sleep 1
+[ "$(timeout 5 wl-paste -n)" = "second" ] || fail "searching does not move the cursor: $(wl-paste -n)"
+wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl
+wtype -s 300 'typed' -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/selected)" = "typed" ] || fail "the program got keys for selecting"
+
+# Enter opens the address at the cursor, the real one and not what the text says.
+mkdir -p /tmp/fake
+printf '#!/bin/sh\necho "$1" > /tmp/opened\n' > /tmp/fake/xdg-open
+chmod +x /tmp/fake/xdg-open
+PATH=/tmp/fake:$PATH "$krt" -e sh -c 'printf "\033]8;;https://real.example/x\033\\\\https://text.example\033]8;;\033\\\\\n"; exec cat' > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl
+wtype -s 300 k0
+sleep 0.5
+grim "$out/address.png"
+wtype -s 300 -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/opened)" = "https://real.example/x" ] || fail "Enter does not open the address"
+
 # A changed configuration is used at once; a wrong one is reported in the title and ignored.
 live=/tmp/live/config.toml
 mkdir -p /tmp/live
@@ -144,7 +182,7 @@ wait $pid || fail "hidden window"
 swaymsg -q 'for_window [app_id="krt"] move to workspace 1'
 
 # Searching a long history goes on without any other event.
-printf 'scrollback = 400000\n' > /tmp/long.toml
+printf 'scrollback = 400000\n[keys]\n"alt+c" = "copy"\n' > /tmp/long.toml
 "$krt" -c /tmp/long.toml -e sh -c 'echo "the needle"; seq 1 300000; exec cat' > "$out/krt.log" 2>&1 &
 pid=$!
 sleep 6
@@ -156,6 +194,47 @@ sleep 0.5
 [ "$(wl-paste -n)" = needle ] || fail "nothing found in a long history: $(wl-paste -n)"
 kill $pid
 wait $pid || true
+
+# Keys that come while a search goes on wait for it, in order, unless it is cancelled.
+printf 'nothing' > /tmp/opened
+link() { printf '\033]8;;https://%s.example/\033\\%s\033]8;;\033\\' "$1" "$2"; }
+{ link new needle; printf '\n'; seq 1 300000; link old other; printf '\n'; } > /tmp/long.txt
+PATH=/tmp/fake:$PATH "$krt" -c /tmp/long.toml -e sh -c 'cat /tmp/long.txt; touch /tmp/loaded; exec cat > /tmp/got2' > "$out/krt.log" 2>&1 &
+pid=$!
+for _ in $(seq 60); do [ -e /tmp/loaded ] && break; sleep 0.5; done
+sleep 2
+wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl
+wtype -s 300 k0
+sleep 0.5
+# The address at the match was not shown yet, and the one that was is not at the cursor.
+wtype -s 300 '?needle' -k Return -k Return
+sleep 3
+[ "$(cat /tmp/opened)" = nothing ] || fail "Enter opened $(cat /tmp/opened)"
+wtype -s 300 'G?absent' -k Return '?needle' -k Return 'vey'
+sleep 5
+[ "$(wl-paste -n)" = needle ] || fail "waiting keys are out of order: $(wl-paste -n)"
+# Also if it is the shortcut that copies.
+printf other | wl-copy
+wtype -s 300 'G?needle' -k Return 've' -M ctrl -M shift -k c -m shift -m ctrl
+sleep 5
+[ "$(wl-paste -n)" = needle ] || fail "copying does not wait for the match: $(wl-paste -n)"
+wtype -s 300 -k Escape
+printf other | wl-copy
+wtype -s 300 'G?needle' -k Return 've' -M alt -k c -m alt
+sleep 5
+[ "$(wl-paste -n)" = needle ] || fail "copying with Alt does not wait: $(wl-paste -n)"
+wtype -s 300 -k Escape
+wtype -s 300 'G?absent' -k Return 'iwrong' -k Return -M ctrl -M shift -k f -m shift -m ctrl '299999'
+sleep 3
+wtype -s 300 -M ctrl -M shift -k c -m shift -m ctrl
+sleep 1
+[ "$(wl-paste -n)" = 299999 ] || fail "cancelled keys came back: $(wl-paste -n)"
+# Ends the search, then the mode.
+wtype -s 300 -k Escape -s 300 -k Escape -s 300 'typed' -k Return
+sleep 1
+kill $pid
+wait $pid || true
+[ "$(cat /tmp/got2)" = "typed" ] || fail "cancelled keys reached the program: $(cat /tmp/got2)"
 
 # Text for a search bar that was closed meanwhile goes nowhere.
 printf 'secret-paste\n' | wl-copy

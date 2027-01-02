@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tracing::warn;
 
 use crate::pty::{Command, Pty, PtyError, PtyEvent};
-use crate::term::{ReportedColors, Size, Terminal};
+use crate::term::{Place, ReportedColors, Size, Terminal};
 
 /// How long to wait for remaining output after the program exited. Background processes
 /// can keep the terminal open forever.
@@ -133,13 +133,19 @@ impl Session {
     }
 
     /// Changes the size of the screen and how many pixels a cell has, and tells the program.
-    pub fn fit(&mut self, size: Size, cell: (u32, u32)) {
+    /// Places stay with their text.
+    pub fn fit<'a>(
+        &mut self,
+        size: Size,
+        cell: (u32, u32),
+        places: impl IntoIterator<Item = &'a mut Place>,
+    ) {
         if size == self.terminal.size() && cell == self.cell {
             return;
         }
         self.cell = cell;
         self.terminal.set_cell_size(cell);
-        self.terminal.resize(size);
+        self.terminal.resize_with(size, places);
         if let Err(error) = self.pty.resize(size, cell) {
             warn!(%error, "the program was not told about the new size");
         }

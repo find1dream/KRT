@@ -1,5 +1,6 @@
 //! The window: connects the window system, the session and the renderer.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -23,13 +24,14 @@ use crate::font::{FontError, Fonts};
 use crate::frame::{FrameClock, Wake};
 use crate::geometry::{Curvature, Layout};
 use crate::input::ime::Composer;
-use crate::input::keyboard::{Key, Shortcut, Special, latin_key};
+use crate::input::keyboard::{Key, Shortcut, Special, Typed, latin_key};
 use crate::input::{Modifiers, mouse, paste};
 use crate::open;
 use crate::pty::{Command, PtyError};
 use crate::render::{self, Glyphs, Gpu, Moment, Overlay, RenderError, Renderer, Scene};
+use crate::select::{Outcome, Selecting};
 use crate::session::{Progress, Session};
-use crate::term::{Anchor, Event, MouseMode, Point, Seek, SelectionKind, Size};
+use crate::term::{Anchor, Event, Link, MouseMode, Place, Point, Seek, SelectionKind, Size};
 use crate::theme::Theme;
 use crate::tube::Tube;
 use crate::watch;
@@ -47,6 +49,8 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Time for searching between looking for events. Long texts need several of these.
 const SEARCH_BUDGET: Duration = Duration::from_millis(5);
+/// Keys that are kept while a search goes on.
+const MAX_WAITING: usize = 256;
 const ZOOM_STEP: f32 = 2.0;
 
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +160,9 @@ pub fn run(
         clipboard,
         mailbox,
         composer: Composer::default(),
+        selecting: None,
+        waiting: VecDeque::new(),
+        ime_allowed: true,
         ime_area: None,
         modifiers: Modifiers::default(),
         pointer: Pointer::default(),
@@ -216,6 +223,8 @@ struct View {
 struct Pointer {
     /// In the window.
     inside: bool,
+    /// It looks like one.
+    hand: bool,
     /// Cell under the pointer and whether it is in the right half.
     at: Point,
     right_half: bool,
@@ -240,6 +249,11 @@ struct App {
     clipboard: Clipboard,
     mailbox: Mailbox,
     composer: Composer,
+    /// While the keyboard moves a cursor instead of typing.
+    selecting: Option<Selecting>,
+    /// Keys that came while the cursor was still on its way to a match.
+    waiting: VecDeque<(Typed, Modifiers)>,
+    ime_allowed: bool,
     /// What the input method knows about the place of the cursor.
     ime_area: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
     clock: FrameClock,
@@ -466,8 +480,7 @@ impl App {
             retry_at: None,
             instance,
         };
-        self.session
-            .fit(view.layout.size, self.glyphs.metrics().cell);
+        self.fit(view.layout.size);
         Ok(view)
     }
 
@@ -531,10 +544,23 @@ impl App {
         let surface = (view.surface_config.width, view.surface_config.height);
         view.layout = self.layout_for(surface);
         view.renderer.resize(surface);
-        self.session
-            .fit(view.layout.size, self.glyphs.metrics().cell);
+        self.fit(view.layout.size);
         self.view = Some(view);
         self.clock.changed();
+    }
+
+    fn fit(&mut self, size: Size) {
+        let before = self.session.terminal.size();
+        let places = self.selecting.iter_mut().flat_map(Selecting::places);
+        let places = places.chain(self.bar.places());
+        let cell = self.glyphs.metrics().cell;
+        self.session.fit(size, cell, places);
+        if let Some(selecting) = &mut self.selecting {
+            selecting.restore(&mut self.session.terminal);
+        }
+        if size != before {
+            self.bar.resume(&self.session.terminal);
+        }
     }
 
     fn resized(&mut self, size: PhysicalSize<u32>) {
@@ -639,6 +665,7 @@ impl App {
             preedit: if self.bar.is_searching() { "" } else { preedit },
             bar: &bar,
             link: self.bar.link().map(|link| link.span),
+            cursor: self.selecting.as_ref().map(Selecting::place),
         };
         let banner = self
             .banner
@@ -708,6 +735,8 @@ impl App {
         }
         let text;
         let key = match &event.logical_key {
+            // With Ctrl its text is a control byte.
+            keyboard::Key::Named(NamedKey::Space) => Key::Text(" "),
             keyboard::Key::Named(named) => match special(*named) {
                 Some(special) => Key::Special(special),
                 None => match &event.text {
@@ -726,17 +755,58 @@ impl App {
             }
             keyboard::Key::Dead(_) | keyboard::Key::Unidentified(_) => return,
         };
-        let terminal = &self.session.terminal;
-        let alternate = terminal.on_alternate_screen();
-        if let Some(shortcut) = crate::input::keyboard::shortcut(key, self.modifiers, alternate) {
-            self.shortcut(shortcut);
-            return;
+        // Programs get what was typed with Alt, but shortcuts are Latin.
+        if let keyboard::Key::Character(character) = &event.logical_key
+            && self.modifiers.alt
+        {
+            let latin = latin_key(character, us_character(event.physical_key));
+            if self.shortcut_for(Key::Text(&latin)).is_some() {
+                self.press(Key::Text(&latin));
+                return;
+            }
         }
+        self.press(key);
+    }
+
+    fn shortcut_for(&self, key: Key<'_>) -> Option<Shortcut> {
+        let alternate = self.session.terminal.on_alternate_screen();
+        let keys = &self.config.keys;
+        keys.shortcut(key, self.modifiers, alternate)
+    }
+
+    /// A key that was pressed now, or earlier and had to wait.
+    fn press(&mut self, key: Key<'_>) {
+        match self.shortcut_for(key) {
+            // It is meant for what will be selected then.
+            Some(Shortcut::Copy) if self.is_moving() => self.wait(key),
+            Some(shortcut) => self.shortcut(shortcut),
+            None => self.key(key),
+        }
+    }
+
+    /// The cursor for selecting is on its way to a match.
+    fn is_moving(&self) -> bool {
+        self.selecting.is_some() && self.bar.is_moving()
+    }
+
+    fn wait(&mut self, key: Key<'_>) {
+        if self.waiting.len() < MAX_WAITING {
+            self.waiting.push_back((key.into(), self.modifiers));
+        }
+    }
+
+    /// A key that is not a shortcut.
+    fn key(&mut self, key: Key<'_>) {
         if self.bar.is_searching() {
             self.search_key(key);
             return;
         }
-        let bytes = crate::input::keyboard::encode(key, self.modifiers, terminal.modes());
+        if self.selecting.is_some() {
+            self.selecting_key(key);
+            return;
+        }
+        let modes = self.session.terminal.modes();
+        let bytes = crate::input::keyboard::encode(key, self.modifiers, modes);
         self.type_bytes(bytes);
     }
 
@@ -760,18 +830,123 @@ impl App {
             }
             Shortcut::Paste => self.ask_to_paste(Board::Clipboard),
             Shortcut::Search => {
-                if self.bar.open_search() {
+                self.waiting.clear();
+                let origin = self.selecting.as_ref().map(|cursor| (cursor.place(), true));
+                self.open_search(origin);
+            }
+            Shortcut::Select => match self.selecting {
+                Some(_) => {
+                    self.waiting.clear();
+                    self.leave_selecting();
+                }
+                None => {
+                    self.bar.close_search();
                     terminal.clear_selection();
+                    self.selecting = Some(Selecting::new(terminal));
                     self.clock.changed();
                 }
-            }
-            Shortcut::PageUp => terminal.scroll_view(page),
-            Shortcut::PageDown => terminal.scroll_view(-page),
-            Shortcut::Top => terminal.scroll_view(isize::MAX),
-            Shortcut::Bottom => terminal.scroll_view(isize::MIN),
+            },
+            Shortcut::PageUp => self.scroll(page),
+            Shortcut::PageDown => self.scroll(-page),
+            Shortcut::Top => self.scroll(isize::MAX),
+            Shortcut::Bottom => self.scroll(isize::MIN),
             Shortcut::ZoomIn => self.zoom(self.font_size.adjusted(ZOOM_STEP)),
             Shortcut::ZoomOut => self.zoom(self.font_size.adjusted(-ZOOM_STEP)),
             Shortcut::ZoomReset => self.zoom(self.config.font.size),
+        }
+    }
+
+    /// Scrolls the view for the user.
+    fn scroll(&mut self, rows: isize) {
+        let terminal = &mut self.session.terminal;
+        terminal.scroll_view(rows);
+        if let Some(selecting) = &mut self.selecting {
+            selecting.stay_in_view(terminal);
+        }
+    }
+
+    fn open_search(&mut self, origin: Option<(Place, bool)>) {
+        if self.bar.open_search(origin) {
+            if self.selecting.is_none() {
+                self.session.terminal.clear_selection();
+            }
+            self.clock.changed();
+        }
+    }
+
+    /// A key while it selects text.
+    fn selecting_key(&mut self, key: Key<'_>) {
+        let terminal = &mut self.session.terminal;
+        let Some(selecting) = &mut self.selecting else {
+            return;
+        };
+        if self.bar.is_moving() {
+            if key == Key::Special(Special::Escape) {
+                self.waiting.clear();
+                if let Some(origin) = self.bar.close_search() {
+                    selecting.go_to(origin, terminal);
+                }
+            } else {
+                // It is meant for the place of the match.
+                self.wait(key);
+            }
+            self.clock.changed();
+            return;
+        }
+        self.bar.dismiss();
+        let outcome = selecting.press(key, self.modifiers, terminal);
+        let at = selecting.place();
+        match outcome {
+            Outcome::Moved => {}
+            Outcome::Copy(text) => self.clipboard.copy(Board::Clipboard, text),
+            Outcome::Search { up } => self.open_search(Some((at, up))),
+            Outcome::Next { reverse } => self.bar.repeat(at, reverse, terminal),
+            Outcome::Open => {
+                // It may have moved since the last picture.
+                self.find_link();
+                if let Some(address) = self.bar.visible_address() {
+                    open::open(address);
+                }
+            }
+            Outcome::Leave => self.leave_selecting(),
+        }
+        self.clock.changed();
+    }
+
+    /// Goes on with what waited for the end of a search.
+    fn use_waiting_keys(&mut self) {
+        let modifiers = self.modifiers;
+        while !self.bar.is_moving()
+            && let Some((key, modifiers)) = self.waiting.pop_front()
+        {
+            self.modifiers = modifiers;
+            self.press(key.as_key());
+        }
+        self.modifiers = modifiers;
+    }
+
+    /// Ends it and returns to the cursor of the program.
+    fn leave_selecting(&mut self) {
+        self.stop_selecting();
+        self.session.terminal.scroll_view(isize::MIN);
+    }
+
+    /// Ends it, but the view stays.
+    fn stop_selecting(&mut self) {
+        if self.selecting.take().is_some() {
+            self.bar.close_search();
+            self.session.terminal.clear_selection();
+            self.find_link();
+            self.clock.changed();
+        }
+    }
+
+    /// The keys for selecting are not for the input method, but what is searched for is.
+    fn update_ime(&mut self) {
+        let allowed = self.selecting.is_none() || self.bar.is_searching();
+        if let Some(view) = self.view.as_ref().filter(|_| allowed != self.ime_allowed) {
+            self.ime_allowed = allowed;
+            view.window.set_ime_allowed(allowed);
         }
     }
 
@@ -781,8 +956,23 @@ impl App {
         match key {
             Key::Special(Special::Escape) => {
                 // The view and the match stay, for copying.
-                self.bar.close_search();
+                let origin = self.bar.close_search();
+                if let (Some(selecting), Some(origin)) = (&mut self.selecting, origin) {
+                    selecting.go_to(origin, &mut self.session.terminal);
+                }
                 self.clock.changed();
+            }
+            Key::Special(Special::Enter) if self.selecting.is_some() => {
+                self.bar.settle();
+                self.clock.changed();
+            }
+            Key::Special(Special::Up | Special::Down) if self.selecting.is_some() => {
+                let at = self.selecting.as_ref().map(Selecting::place);
+                if let Some(at) = at.filter(|_| !self.bar.is_running()) {
+                    let up = key == Key::Special(Special::Up);
+                    self.bar.look(at, up, &self.session.terminal);
+                    self.clock.changed();
+                }
             }
             Key::Special(Special::Enter) if shift => self.seek(Seek::Down),
             Key::Special(Special::Enter | Special::Up) => self.seek(Seek::Up),
@@ -827,11 +1017,18 @@ impl App {
             }
             return;
         }
+        self.waiting.clear();
+        self.stop_selecting();
         let bracketed = self.session.terminal.modes().bracketed_paste;
         self.type_bytes(paste::encode(text, bracketed));
     }
 
     fn compose(&mut self, event: Ime) {
+        let typed = matches!(event, Ime::Preedit(..) | Ime::Commit(_));
+        if typed && self.selecting.is_some() && !self.bar.is_searching() {
+            // It was on its way when the input method was turned off.
+            return;
+        }
         let composing = self.composer.is_composing();
         let changed = match event {
             Ime::Enabled => {
@@ -943,23 +1140,25 @@ impl App {
             return;
         }
         let reported = self.program_wants_mouse();
+        if button == mouse::Button::Left && !reported {
+            self.waiting.clear();
+            self.stop_selecting();
+        }
         // Before the button counts as selecting text.
         self.find_link();
         self.pointer.buttons.press(button, reported);
         match button {
             _ if reported => self.report_mouse(mouse::Action::Press(button)),
-            mouse::Button::Left => {
-                match self.bar.link() {
-                    Some(_) => {
-                        if let Some(address) = self.bar.visible_address() {
-                            open::open(address);
-                        }
-                        // Moving on does not select anything.
-                        self.pointer.buttons.release(button);
+            mouse::Button::Left => match self.bar.link() {
+                Some(_) => {
+                    if let Some(address) = self.bar.visible_address() {
+                        open::open(address);
                     }
-                    None => self.start_selection(),
+                    // Moving on does not select anything.
+                    self.pointer.buttons.release(button);
                 }
-            }
+                None => self.start_selection(),
+            },
             mouse::Button::Middle => self.ask_to_paste(Board::Primary),
             mouse::Button::Right => {}
         }
@@ -977,12 +1176,35 @@ impl App {
         } else {
             None
         };
-        if !self.bar.set_link(link) {
-            return;
+        self.show_hand(link.is_some());
+        if link.is_some() && self.bar.is_in_vain() {
+            // Its message would hide where the link leads.
+            self.bar.dismiss();
+            self.clock.changed();
         }
-        self.clock.changed();
-        if let Some(view) = &self.view {
-            view.window.set_cursor(if self.bar.link().is_some() {
+        let link = link.or_else(|| self.link_at_cursor());
+        if self.bar.set_link(link) {
+            self.clock.changed();
+        }
+    }
+
+    /// The link where the cursor for selecting is.
+    fn link_at_cursor(&self) -> Option<Link> {
+        let at = self.selecting.as_ref()?.place();
+        let terminal = &self.session.terminal;
+        let row = at.line.checked_sub(terminal.view_line(0))?;
+        let point = Point {
+            row: usize::try_from(row).ok()?,
+            col: at.col,
+        };
+        (!self.bar.is_searching()).then(|| terminal.link_at(point))?
+    }
+
+    /// Changes the pointer over something that a click opens.
+    fn show_hand(&mut self, hand: bool) {
+        if let Some(view) = self.view.as_ref().filter(|_| hand != self.pointer.hand) {
+            self.pointer.hand = hand;
+            view.window.set_cursor(if hand {
                 CursorIcon::Pointer
             } else {
                 CursorIcon::Default
@@ -1015,6 +1237,11 @@ impl App {
                 position.y as f32 / self.glyphs.metrics().cell.1 as f32
             }
         };
+        if self.selecting.is_some() {
+            let lines = self.pointer.wheel.lines(lines);
+            self.scroll(lines);
+            return;
+        }
         if self.program_wants_mouse() {
             let notches = self.pointer.wheel.notches(lines);
             let action = if notches > 0 {
@@ -1030,7 +1257,7 @@ impl App {
         let lines = self.pointer.wheel.lines(lines);
         let modes = *self.session.terminal.modes();
         if !self.session.terminal.on_alternate_screen() {
-            self.session.terminal.scroll_view(lines);
+            self.scroll(lines);
         } else if modes.alternate_scroll && lines != 0 {
             let keys = mouse::wheel_as_keys(lines > 0, lines.unsigned_abs(), &modes);
             self.session.write(keys);
@@ -1249,9 +1476,28 @@ impl ApplicationHandler<Message> for App {
         if std::mem::take(&mut self.rescaled) {
             self.relayout();
         }
+        if let Some(selecting) = &mut self.selecting {
+            selecting.follow(&mut self.session.terminal);
+            self.find_link();
+        }
+        self.update_ime();
         let until = now + SEARCH_BUDGET;
         let searching = self.bar.advance(&mut self.session.terminal, until);
         if searching == bar::Progress::Done {
+            let found = self.bar.has_found();
+            let start = self.session.terminal.selection().map(|span| span.start);
+            let origin = self.bar.origin();
+            if let Some(selecting) = &mut self.selecting {
+                let place = match start {
+                    Some((line, col)) if found => Some(Place { line, col }),
+                    _ => origin,
+                };
+                selecting.go_to(
+                    place.unwrap_or(selecting.place()),
+                    &mut self.session.terminal,
+                );
+            }
+            self.use_waiting_keys();
             self.clock.changed();
         }
         let gpu_due = self.gpu_lost.then(|| self.gpu_opened + GPU_INTERVAL);
@@ -1264,7 +1510,7 @@ impl ApplicationHandler<Message> for App {
             self.session.deadline(),
             self.banner.until(),
         ];
-        event_loop.set_control_flow(if self.output_waiting || searching == bar::Progress::More {
+        event_loop.set_control_flow(if self.output_waiting || self.bar.is_running() {
             ControlFlow::Poll
         } else {
             let next = wakeups.into_iter().flatten().min();

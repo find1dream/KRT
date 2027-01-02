@@ -9,7 +9,7 @@ use krt::config::{Effects, FontConfig, ScreenConfig, ScreenMode};
 use krt::font::Fonts;
 use krt::geometry::Layout;
 use krt::render::{Glyphs, Gpu, Image, Moment, Offscreen, Overlay, Renderer, Scene};
-use krt::term::{Point, Seek, Size, Span, Terminal};
+use krt::term::{Place, Point, Seek, Size, Span, Terminal};
 use krt::theme::{Theme, xterm_color};
 
 const FOCUSED: Overlay<'static> = Overlay {
@@ -17,6 +17,7 @@ const FOCUSED: Overlay<'static> = Overlay {
     preedit: "",
     bar: "",
     link: None,
+    cursor: None,
 };
 
 struct Setup {
@@ -114,6 +115,7 @@ fn cursor_shapes_and_focus() {
             preedit: "",
             bar: "",
             link: None,
+            cursor: None,
         };
         let image = setup.draw(&setup.terminal(text), overlay);
         setup.light(&image, 0, 0, 1)
@@ -123,6 +125,21 @@ fn cursor_shapes_and_focus() {
     let bar = light("\x1b[6 q", true);
     assert!(block > hollow && hollow > bar && bar > 0);
     assert_eq!(light("\x1b[?25l", true), 0);
+}
+
+#[test]
+fn the_cursor_for_selecting_replaces_the_other_one() {
+    let mut setup = Setup::new(4, 2);
+    let overlay = Overlay {
+        cursor: Some(Place { line: 1, col: 2 }),
+        ..FOCUSED
+    };
+    for text in ["", "\x1b[?25l", "\x1b[6 q"] {
+        let image = setup.draw(&setup.terminal(text), overlay);
+        assert_eq!(setup.light(&image, 0, 0, 4), 0);
+        assert_eq!(setup.light(&image, 1, 0, 2), 0);
+        assert!(setup.light(&image, 1, 2, 1) > 0);
+    }
 }
 
 #[test]
@@ -160,6 +177,7 @@ fn preedit_covers_the_cells_at_the_cursor() {
         preedit: "ni",
         bar: "",
         link: None,
+        cursor: None,
     };
     let with = setup.draw(&terminal, overlay);
     let without = setup.draw(&setup.terminal("abcdef\x1b[?25l"), FOCUSED);
@@ -181,6 +199,7 @@ fn preedit_is_visible_when_the_program_hides_the_cursor() {
         preedit: "ni",
         bar: "",
         link: None,
+        cursor: None,
     };
     let image = setup.draw(&terminal, overlay);
     assert!(setup.light(&image, 0, 0, 2) > 0);
@@ -466,6 +485,7 @@ fn under_cursor(setup: &mut Setup, z: i32, preedit: &str) -> Image {
         preedit,
         bar: "",
         link: None,
+        cursor: None,
     };
     setup.draw(&terminal, overlay)
 }

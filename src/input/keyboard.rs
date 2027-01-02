@@ -4,7 +4,7 @@ use super::Modifiers;
 use crate::term::Modes;
 
 /// Keys that do not produce text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Special {
     Enter,
     Tab,
@@ -31,6 +31,31 @@ pub enum Key<'a> {
     Special(Special),
 }
 
+/// A key to be used later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Typed {
+    Text(String),
+    Special(Special),
+}
+
+impl Typed {
+    pub fn as_key(&self) -> Key<'_> {
+        match self {
+            Self::Text(text) => Key::Text(text),
+            Self::Special(special) => Key::Special(*special),
+        }
+    }
+}
+
+impl From<Key<'_>> for Typed {
+    fn from(key: Key<'_>) -> Self {
+        match key {
+            Key::Text(text) => Self::Text(text.to_owned()),
+            Key::Special(special) => Self::Special(special),
+        }
+    }
+}
+
 /// Something KRT does itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -44,13 +69,26 @@ pub enum Shortcut {
     Top,
     Bottom,
     Search,
+    /// Move and select with the keyboard, or stop that.
+    Select,
 }
+
+impl Shortcut {
+    /// Only makes sense where there is a history.
+    pub fn scrolls(self) -> bool {
+        matches!(
+            self,
+            Self::PageUp | Self::PageDown | Self::Top | Self::Bottom
+        )
+    }
+}
+
+/// Everything before this is Latin, including accented letters.
+pub const OTHER_SCRIPTS: char = '\u{250}';
 
 /// The character that counts while Ctrl is held: programs know only Latin letters, so other
 /// scripts fall back to `physical`, the character the key has on a US keyboard.
 pub fn latin_key(text: &str, physical: Option<char>) -> String {
-    // Everything before this is Latin, including accented letters.
-    const OTHER_SCRIPTS: char = '\u{250}';
     match physical {
         Some(physical) if text.starts_with(|c| c >= OTHER_SCRIPTS) => physical.to_string(),
         _ => text.to_owned(),
@@ -69,6 +107,7 @@ pub fn shortcut(key: Key<'_>, mods: Modifiers, alternate: bool) -> Option<Shortc
             "C" | "c" if shift => Some(Shortcut::Copy),
             "V" | "v" if shift => Some(Shortcut::Paste),
             "F" | "f" if shift => Some(Shortcut::Search),
+            " " if shift => Some(Shortcut::Select),
             "+" | "=" => Some(Shortcut::ZoomIn),
             "-" if !shift => Some(Shortcut::ZoomOut),
             "0" => Some(Shortcut::ZoomReset),
@@ -264,6 +303,8 @@ mod tests {
         assert_eq!(text("c", CTRL), None);
         assert_eq!(text("F", CTRL_SHIFT), Some(Shortcut::Search));
         assert_eq!(text("f", CTRL), None);
+        assert_eq!(text(" ", CTRL_SHIFT), Some(Shortcut::Select));
+        assert_eq!(text(" ", CTRL), None);
         assert_eq!(text("+", CTRL_SHIFT), Some(Shortcut::ZoomIn));
         assert_eq!(text("_", CTRL_SHIFT), None);
         assert_eq!(text("0", NONE), None);

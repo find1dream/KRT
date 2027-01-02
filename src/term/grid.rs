@@ -127,17 +127,21 @@ impl Grid {
                 break;
             };
             if keep {
-                // Wrapped rows keep their width so that reflow can join them.
-                if !row.wrapped {
-                    row.cells.truncate(row.used());
-                    row.cells.shrink_to_fit();
-                }
-                self.push_history(row);
-                row = Row::blank(self.size.cols(), bg);
-            } else {
-                row.cells.fill(Cell::blank(bg));
-                row.wrapped = false;
+                // Wrapped rows keep their width so that reflow can join them. A copy has exactly
+                // the size it needs; what is left of a shortened one could hardly be used again.
+                let len = if row.wrapped {
+                    row.cells.len()
+                } else {
+                    row.used()
+                };
+                self.push_history(Row {
+                    cells: row.cells.drain(..len).collect(),
+                    wrapped: row.wrapped,
+                });
             }
+            row.cells.clear();
+            row.cells.resize(self.size.cols(), Cell::blank(bg));
+            row.wrapped = false;
             self.screen.insert(region.end - 1, row);
         }
         if region.start == 0 && !self.keeps_history() {
