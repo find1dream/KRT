@@ -19,6 +19,7 @@ portable-pty = "0.9"
 png = "0.18"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 swash = { version = "0.2", default-features = false, features = ["std", "scale", "render"] }
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
@@ -28,7 +29,7 @@ unicode-normalization = "0.1"
 unicode-width = "0.2"
 wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "wgsl"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

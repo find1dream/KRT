@@ -193,6 +193,102 @@ fn colours() {
     assert_eq!(pen("38;5;999").0, Color::Default);
 }
 
+/// The text of each cell that is not covered by another one, and the cursor after it.
+fn cells(cols: usize, text: &str) -> (Vec<String>, Point) {
+    let term = fed(cols, 3, text);
+    let rows = (0..3).flat_map(|row| term.view_row(row).cells.iter());
+    let cells = rows.filter(|cell| {
+        !cell.flags.contains(Flags::WIDE_SPACER) && (cell.c != ' ' || cell.marks().next().is_some())
+    });
+    let cells = cells.map(|cell| std::iter::once(cell.c).chain(cell.marks()).collect());
+    (cells.collect(), term.cursor())
+}
+
+const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+const KISS: &str = "🧑🏻\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}🧑🏿";
+const SCOTLAND: &str = "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+
+#[test]
+fn emoji_of_several_characters_are_one() {
+    for emoji in [
+        "🇯🇵",
+        FAMILY,
+        KISS,
+        SCOTLAND,
+        "👍🏽",
+        "☝🏽",
+        "❤\u{fe0f}",
+        "1\u{fe0f}\u{20e3}",
+        "🏳\u{fe0f}\u{200d}🌈",
+        "👩🏽\u{200d}💻",
+    ] {
+        let (found, cursor) = cells(20, &format!("a{emoji}b"));
+        assert_eq!(found, ["a", emoji, "b"], "{emoji}");
+        assert_eq!(cursor, at(0, 4), "{emoji}");
+    }
+}
+
+#[test]
+fn what_is_not_one_emoji() {
+    for (text, expected, col) in [
+        ("🇯🇵🇫🇷", vec!["🇯🇵", "🇫🇷"], 4),
+        ("🇯🇵🇫", vec!["🇯🇵", "🇫"], 3),
+        ("👍👍", vec!["👍", "👍"], 4),
+        ("a🏽", vec!["a", "🏽"], 3),
+        ("中\u{200d}中", vec!["中\u{200d}", "中"], 4),
+        ("❤", vec!["❤"], 1),
+        ("a\u{fe0f}", vec!["a\u{fe0f}"], 1),
+        // Something happened in between.
+        ("🇯\x1b[1;2H🇵", vec!["🇯", "🇵"], 2),
+        ("🇯\r\n🇵", vec!["🇯", "🇵"], 1),
+    ] {
+        let (found, cursor) = cells(20, text);
+        assert_eq!(
+            (found, cursor.col),
+            (expected.iter().map(ToString::to_string).collect(), col),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn emoji_at_the_end_of_a_line() {
+    // It gets wider when the second part comes, and moves to the next line.
+    for emoji in ["🇯🇵", "❤\u{fe0f}", FAMILY] {
+        let term = fed(4, 3, &format!("abc{emoji}d"));
+        assert!(term.view_row(0).wrapped, "{emoji}");
+        assert!(
+            term.view_row(0).cells[3].flags.contains(Flags::WRAP_PAD),
+            "{emoji}"
+        );
+        assert_eq!(
+            term.view_row(1).cells[0].marks().count(),
+            emoji.chars().count() - 1
+        );
+        assert_eq!(term.cursor(), at(1, 3), "{emoji}");
+    }
+    // Without wrapping it stays within the line.
+    let term = fed(4, 3, "\x1b[?7labc🇯🇵");
+    assert!(term.view_row(0).cells[2].flags.contains(Flags::WIDE));
+    assert!(!term.view_row(0).wrapped);
+}
+
+#[test]
+fn emoji_get_wider_in_insert_mode() {
+    let term = fed(8, 2, "xyz\r\x1b[4h🇯🇵");
+    let text: String = term.view_row(0).cells.iter().map(|cell| cell.c).collect();
+    assert_eq!(text, "🇯 xyz   ");
+}
+
+#[test]
+fn emoji_can_arrive_in_pieces() {
+    let mut term = fed(10, 2, "");
+    for byte in KISS.bytes() {
+        term.feed(&[byte]);
+    }
+    assert_eq!(term.cursor(), at(0, 2));
+}
+
 #[test]
 fn replies() {
     let reply = |query: &str| String::from_utf8(fed(80, 24, query).take_replies()).unwrap();
@@ -202,6 +298,7 @@ fn replies() {
     assert_eq!(reply("ab\x1b[6n"), "\x1b[1;3R");
     assert_eq!(reply("\x1b[?2004h\x1b[?2004$p"), "\x1b[?2004;1$y");
     assert_eq!(reply("\x1b[?2026$p"), "\x1b[?2026;2$y");
+    assert_eq!(reply("\x1b[?2027$p"), "\x1b[?2027;3$y");
     assert_eq!(reply("\x1b[?9999$p"), "\x1b[?9999;0$y");
     assert_eq!(reply("\x1b]11;?\x07"), "\x1b]11;rgb:0101/0202/0303\x1b\\");
     assert_eq!(reply("\x1b]4;1;?\x07"), "\x1b]4;1;rgb:cdcd/3131/3131\x1b\\");
@@ -361,6 +458,7 @@ proptest! {
                 6 => prop::sample::select(vec![
                     "a", "bc", "中", "文字", "\u{301}", "\r", "\n", "\r\n", "\t", "\x08",
                     "\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b7", "\x1b8",
+                    "🇯", "👍", "🏽", "\u{200d}", "❤", "\u{fe0f}",
                     "\x1bM", "\x1bD", "\x1bc", "\x1b[!p", "\x1b[4h", "\x1b[4l", "\x1b[?6h",
                     "\x1b[?6l", "\x1b[?7l", "\x1b[?7h", "\x1b#8", "\x1b[3J",
                 ]).prop_map(|text| (text.to_owned(), None)),
@@ -998,4 +1096,243 @@ fn a_reset_keeps_the_limits_for_images() {
         replies.contains("i=1,") && replies.contains("i=2,"),
         "{replies:?}"
     );
+}
+
+const PROMPT: &str = "\x1b]133;A\x07$ \x1b]133;B\x07";
+
+/// A prompt, a command and its output, as a shell shows them.
+fn command(name: &str, output: &str, status: u8) -> String {
+    format!("{PROMPT}{name}\r\n\x1b]133;C\x07{output}\x1b]133;D;{status}\x07")
+}
+
+fn top(term: &Terminal) -> String {
+    let mut text = String::new();
+    push_text(&term.view_row(0).cells, &mut text);
+    text.trim_end().to_owned()
+}
+
+#[test]
+fn the_view_goes_from_prompt_to_prompt() {
+    let long = "x\r\n".repeat(6);
+    let mut term = term(10, 4);
+    for name in ["one", "two", "three"] {
+        term.feed(command(name, &long, 0).as_bytes());
+    }
+    term.feed(PROMPT.as_bytes());
+    let mut seen = Vec::new();
+    while term.show_previous_prompt() {
+        seen.push(top(&term));
+    }
+    assert_eq!(seen, ["$ three", "$ two", "$ one"]);
+    assert!(term.show_next_prompt());
+    assert_eq!(top(&term), "$ two");
+    assert!(term.show_next_prompt() && term.show_next_prompt());
+    assert_eq!(term.view_offset(), 0, "the last one is on the screen");
+    // Programs that fill the screen have no prompts.
+    term.feed(b"\x1b[?1049h");
+    assert!(!term.show_previous_prompt());
+    term.feed(PROMPT.as_bytes());
+    term.feed(b"\x1b[?1049l");
+    assert!(term.show_previous_prompt());
+    assert_eq!(top(&term), "$ three");
+}
+
+#[test]
+fn without_marks_there_are_no_prompts() {
+    let mut term = fed(10, 3, &"$ ls\r\nx\r\n".repeat(9));
+    assert!(!term.show_previous_prompt() && !term.show_next_prompt());
+    assert_eq!(term.view_offset(), 0);
+    assert_eq!(term.last_output(), None);
+}
+
+#[test]
+fn the_output_of_the_last_command() {
+    let mut term = fed(10, 4, &command("a", "one\r\n  two  \r\n\r\n", 0));
+    assert_eq!(term.last_output().unwrap(), "one\n  two");
+    // Long lines are one, and a missing line end is no problem.
+    term.feed(command("b", "0123456789abcdef", 1).as_bytes());
+    assert_eq!(term.last_output().unwrap(), "0123456789abcdef");
+    // The next one has not ended.
+    term.feed(format!("\r\n{PROMPT}c\r\n\x1b]133;C\x07more").as_bytes());
+    assert_eq!(term.last_output().unwrap(), "0123456789abcdef");
+    term.feed(b"\x1b]133;D\x07\r\n");
+    assert_eq!(term.last_output().unwrap(), "more");
+    term.feed(command("true", "", 0).as_bytes());
+    assert_eq!(term.last_output(), None);
+}
+
+#[test]
+fn output_that_left_the_history_is_gone() {
+    let mut term = fed(10, 3, &command("a", "x\r\n", 0));
+    term.feed("y\r\n".repeat(300).as_bytes());
+    assert!(!term.show_previous_prompt());
+    assert_eq!(term.last_output(), None);
+    term.feed(command("b", "z\r\n", 0).as_bytes());
+    term.feed(b"\r\n\r\n\r\n\x1b[3J");
+    assert!(!term.show_previous_prompt());
+}
+
+#[test]
+fn commands_are_reported() {
+    let mut term = term(10, 3);
+    term.feed(b"\x1b]133;C\x07");
+    assert_eq!(term.take_events(), [Event::CommandStarted]);
+    for (mark, failed) in [
+        ("D", false),
+        ("D;0", false),
+        ("D;1", true),
+        ("D;130;x", true),
+    ] {
+        term.feed(format!("\x1b]133;{mark}\x07\x1b]133;D;9\x07").as_bytes());
+        let ended = term.take_events();
+        term.feed(b"\x1b]133;C\x07");
+        term.take_events();
+        assert_eq!(ended, [Event::CommandEnded { failed }], "{mark}");
+    }
+    term.feed(b"\x1b]133;\x07\x1b]133\x07\x1b]133;Z;;\x07\x1b[?1049h\x1b]133;C\x07");
+    assert_eq!(term.take_events(), []);
+}
+
+#[test]
+fn further_lines_of_a_prompt_are_no_prompts() {
+    let mut term = fed(10, 2, &format!("{PROMPT}for\r\n\x1b]133;A;k=s\x07> x\r\n"));
+    term.feed("x\r\n".repeat(5).as_bytes());
+    assert!(term.show_previous_prompt());
+    assert_eq!(top(&term), "$ for");
+}
+
+proptest! {
+    /// Each prompt has its own text, and is found by it after anything that moves text.
+    #[test]
+    fn prompts_stay_with_their_text(
+        steps in prop::collection::vec((0..5u8, 1..40usize, 2..9usize), 1..40),
+    ) {
+        let mut term = term(12, 5);
+        for (number, (kind, cols, rows)) in steps.into_iter().enumerate() {
+            match kind {
+                0 => term.resize(Size::new(cols.max(6), rows)),
+                1 => term.feed("out ".repeat(cols).as_bytes()),
+                2 => term.feed(b"\x1b[1;3r\x1b[3;1H\n\n\x1b[r\x1b[99;1H\r\n"),
+                _ => {
+                    let text = format!("\r\n{}", command(&number.to_string(), "o\r\n", 0));
+                    term.feed(text.as_bytes());
+                }
+            }
+            term.scroll_view(isize::MIN);
+            let last = term.view_line(0);
+            while term.show_previous_prompt() {
+                prop_assert!(top(&term).starts_with("$ "), "{:?}", top(&term));
+                prop_assert!(term.view_line(0) < last);
+            }
+            term.scroll_view(isize::MIN);
+        }
+    }
+}
+
+/// Whatever programs join, no emoji may vanish.
+#[test]
+fn emoji_after_a_full_cell_are_kept() {
+    let joiner = '\u{200d}';
+    for start in [
+        format!("❤\u{fe0f}{joiner}🔥{joiner}"),
+        format!("🧑🏻{joiner}❤\u{fe0f}{joiner}💋{joiner}🧑🏿{joiner}"),
+        format!("👍🏽{}", format!("{joiner}😀").repeat(9)),
+    ] {
+        let text = screen(40, 2, &format!("{start}{joiner}😃😁😂abc"));
+        for c in ['😃', '😁', '😂'] {
+            assert!(text.contains(c), "{c} is missing in {text:?}");
+        }
+        assert!(text.ends_with("abc"));
+    }
+}
+
+#[test]
+fn emoji_that_do_not_ask_for_a_picture_are_joined() {
+    for text in [
+        "❤\u{200d}🔥",
+        "🏳\u{200d}🌈",
+        "⛹\u{200d}♂\u{fe0f}",
+        "👁\u{200d}🗨",
+    ] {
+        let term = fed(20, 2, text);
+        assert_eq!(term.cursor(), at(0, 2), "{text}");
+        assert_eq!(term.screen_text(), text);
+    }
+    for (text, col) in [
+        ("─\u{200d}─", 2),
+        ("1\u{200d}😀", 3),
+        ("ب\u{200d}ب", 2),
+        ("中\u{200d}😀", 4),
+    ] {
+        assert_eq!(fed(20, 2, text).cursor(), at(0, col), "{text}");
+    }
+}
+
+#[test]
+fn an_address_ends_before_an_emoji() {
+    let term = fed(60, 2, "https://a.example/1\u{fe0f}\u{20e3}x/y");
+    let link = term.link_at(at(0, 5)).unwrap();
+    assert_eq!(&*link.address, "https://a.example/");
+    let cells: Vec<&Cell> = term.row(0).cells.iter().collect();
+    assert_eq!(&*link::in_cells(&cells)[0].1, "https://a.example/");
+}
+
+#[test]
+fn a_command_typed_ahead_does_not_hide_the_end_of_the_last_one() {
+    let mut term = term(10, 3);
+    term.feed(b"\x1b]133;C\x07");
+    term.take_events();
+    term.feed(b"\x1b]133;D;1\x07\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;C\x07");
+    let ended = Event::CommandEnded { failed: true };
+    assert_eq!(term.take_events(), [ended, Event::CommandStarted]);
+}
+
+#[test]
+fn the_first_end_counts() {
+    // zsh marks a missing line end before it lets anyone know.
+    let text = format!("{PROMPT}x\r\n\x1b]133;C\x07foo\x1b]133;D;0\x07%      \r\n\x1b]133;D;0\x07");
+    assert_eq!(fed(10, 4, &text).last_output().unwrap(), "foo");
+}
+
+#[test]
+fn prompts_move_with_lines_inside_the_screen() {
+    let text = format!("top\r\n{PROMPT}one\r\nx\r\n{PROMPT}two");
+    for (keys, line) in [
+        ("\x1b[H\x1b[2L", 3),
+        ("\x1b[2;1H\x1b[L", 2),
+        ("\x1b[2T", 3),
+        ("\x1b[3;1H\x1b[M", 1),
+        ("\x1b[2;6r\x1b[2;1H\x1bM\x1b[r", 2),
+    ] {
+        let mut term = fed(10, 8, &text);
+        term.feed(keys.as_bytes());
+        assert_eq!(term.state.commands.after(0), Some(line), "{keys:?}");
+        let found = term.state.commands.before(u64::MAX).unwrap() as usize;
+        assert_eq!(
+            term.screen_text().lines().nth(found),
+            Some("$ two"),
+            "{keys:?}"
+        );
+    }
+    // There is nothing above the first line.
+    let mut term = fed(10, 8, &format!("{PROMPT}one"));
+    term.feed(b"\x1b[H\x1b[M");
+    assert_eq!(term.state.commands.before(u64::MAX), None);
+    for keys in ["\x1b[2J", "\x1bc", "\x1b[H\x1b[J\x1b[2J"] {
+        let mut term = fed(10, 8, &text);
+        term.feed(keys.as_bytes());
+        assert_eq!(term.state.commands.before(u64::MAX), None, "{keys:?}");
+    }
+}
+
+#[test]
+fn prompts_in_the_history_survive_a_reset_but_not_their_lines() {
+    let mut term = fed(10, 3, &format!("{PROMPT}one\r\n{}", "x\r\n".repeat(5)));
+    term.feed(b"\x1bc");
+    assert!(term.show_previous_prompt());
+    // A narrow window needs more lines than there are.
+    let mut term = Terminal::new(Size::new(40, 2), 5, COLORS);
+    term.feed(format!("{PROMPT}one\r\n{}", "0123456789".repeat(16)).as_bytes());
+    term.resize(Size::new(4, 2));
+    assert!(!term.show_previous_prompt());
 }

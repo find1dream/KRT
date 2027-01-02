@@ -70,6 +70,7 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     exited: Arc<AtomicBool>,
+    process: Option<u32>,
     input: Sender<Vec<u8>>,
     pending_input: Arc<AtomicUsize>,
     events: Receiver<PtyEvent>,
@@ -141,6 +142,7 @@ impl Pty {
         let pty = Self {
             master: pair.master,
             killer: child.clone_killer(),
+            process: child.process_id(),
             exited: Arc::clone(&exited),
             input,
             pending_input: Arc::clone(&pending_input),
@@ -189,6 +191,21 @@ impl Pty {
             debug!("input after the program closed its terminal");
         }
         Ok(())
+    }
+
+    /// Where the program in the foreground is, or else the one that was started.
+    /// They may not exist any more. Looking at them can take long, e.g. on a network.
+    pub fn directories(&self) -> Vec<PathBuf> {
+        let foreground = self.master.process_group_leader();
+        let foreground = foreground.and_then(|process| u32::try_from(process).ok());
+        // Once the program was reaped its process id may belong to someone else.
+        let started = self
+            .process
+            .filter(|_| !self.exited.load(Ordering::Acquire));
+        let directory = |process| std::fs::read_link(format!("/proc/{process}/cwd")).ok();
+        // Those of other users are secret.
+        let found = [foreground, started].into_iter().flatten();
+        found.filter_map(directory).collect()
     }
 
     /// `cell` is the width and height of a cell in pixels, zero if unknown.

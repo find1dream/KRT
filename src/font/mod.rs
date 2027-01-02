@@ -6,6 +6,7 @@
 mod boxes;
 mod fallback;
 mod raster;
+mod sequence;
 
 use std::sync::Arc;
 
@@ -40,6 +41,8 @@ pub struct GlyphKey {
     pub italic: bool,
     /// Two cells wide.
     pub wide: bool,
+    /// Stands for an emoji of several characters that begins with this one. Zero for none.
+    pub sequence: u32,
 }
 
 /// A glyph image: coverage from 0 to 255 per pixel. With colours, each row has all its red
@@ -136,6 +139,7 @@ impl Fonts {
         }
         let request = raster::Request {
             key,
+            text: None,
             pixels: self.pixels,
             metrics: self.metrics,
         };
@@ -150,6 +154,21 @@ impl Fonts {
             Lookup::Pending
         } else {
             warn!("system fonts are unavailable");
+            Lookup::Ready(Glyph::default())
+        }
+    }
+
+    /// The picture of an emoji of several characters. It is blank if no font has it.
+    pub fn sequence(&mut self, key: GlyphKey, text: Arc<str>) -> Lookup {
+        let request = raster::Request {
+            key,
+            text: Some(text),
+            pixels: self.pixels,
+            metrics: self.metrics,
+        };
+        if self.fallback.request(request) {
+            Lookup::Pending
+        } else {
             Lookup::Ready(Glyph::default())
         }
     }
@@ -198,6 +217,7 @@ mod tests {
             bold: false,
             italic: false,
             wide: false,
+            sequence: 0,
         }
     }
 
@@ -274,6 +294,53 @@ mod tests {
             assert!(glyph.width <= 2 * cell.0 + 1, "{} {}", glyph.width, cell.0);
             assert!(glyph.top >= 0, "{c} reaches into the line above");
             assert!(glyph.top as u32 + glyph.height <= cell.1, "{c} is too low");
+        }
+    }
+
+    #[test]
+    fn emoji_of_several_characters_have_one_picture() {
+        let (mut fonts, receiver) = fonts(20.0);
+        let (width, height) = fonts.metrics().cell;
+        let texts = [
+            "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+            "🇯🇵",
+            "🇫🇷",
+            "👍🏽",
+            "👍🏿",
+            "1\u{fe0f}\u{20e3}",
+            "❤\u{fe0f}",
+            "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}",
+        ];
+        let mut pictures: Vec<Glyph> = Vec::new();
+        for (index, text) in texts.iter().enumerate() {
+            let key = GlyphKey {
+                wide: true,
+                sequence: index as u32 + 1,
+                ..key(text.chars().next().unwrap())
+            };
+            assert_eq!(fonts.sequence(key, (*text).into()), Lookup::Pending);
+            let (got, glyph) = deliver(&mut fonts, &receiver).remove(0);
+            assert_eq!(got, key);
+            assert!(glyph.colored && ink(&glyph) > 0, "{text}");
+            assert!(
+                glyph.width <= 2 * width + 1 && glyph.height <= height + 1,
+                "{text}"
+            );
+            assert!(!pictures.contains(&glyph), "{text} looks like another one");
+            pictures.push(glyph);
+        }
+        // There is no such country, and no such family.
+        for text in ["🇽🇽", "🍎\u{200d}🍏", "\u{fe0f}", "👨\u{200d}"] {
+            let key = GlyphKey {
+                sequence: 99,
+                ..key('x')
+            };
+            fonts.sequence(key, text.into());
+            assert_eq!(
+                deliver(&mut fonts, &receiver)[0].1,
+                Glyph::default(),
+                "{text}"
+            );
         }
     }
 

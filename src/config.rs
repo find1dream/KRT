@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -192,12 +193,15 @@ pub struct Config {
     pub animation: bool,
     /// Draw less, to save power.
     pub power_saving: PowerSaving,
+    /// Tell when a command ends that took this long, unless the window has the focus.
+    pub notify_after: NotifyAfter,
     pub window: WindowConfig,
     pub font: FontConfig,
     pub screen: ScreenConfig,
     /// Shortcuts besides the usual ones.
     pub keys: Bindings,
     pub effects: Effects,
+    pub sound: SoundConfig,
 }
 
 impl Default for Config {
@@ -208,14 +212,44 @@ impl Default for Config {
             scrollback: Scrollback(10_000),
             banner: true,
             animation: true,
-            power_saving: PowerSaving::Never,
+            power_saving: PowerSaving::OnBattery,
+            notify_after: NotifyAfter(0),
             window: WindowConfig::default(),
             font: FontConfig::default(),
             screen: ScreenConfig::default(),
             effects: Effects::default(),
             keys: Bindings::default(),
+            sound: SoundConfig::default(),
         }
     }
+}
+
+/// Seconds; zero for never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "u32")]
+pub struct NotifyAfter(u32);
+
+impl NotifyAfter {
+    pub fn get(self) -> Option<Duration> {
+        (self.0 > 0).then(|| Duration::from_secs(self.0.into()))
+    }
+}
+
+impl From<u32> for NotifyAfter {
+    fn from(seconds: u32) -> Self {
+        Self(seconds)
+    }
+}
+
+/// How loud each sound is. All are off by default.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundConfig {
+    /// Once, when the window opens.
+    pub start: Level,
+    pub keys: Level,
+    /// All the time while the window has the focus.
+    pub hum: Level,
 }
 
 /// Number of scrollback lines, limited so that memory stays bounded.

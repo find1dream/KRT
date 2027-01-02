@@ -19,7 +19,10 @@ banner = true
 animation = true
 # Saves power: no persistence, glow, noise or flicker, and at most 30 pictures per second.
 # true, false, or "battery" for while the computer runs on its battery.
-power_saving = false
+power_saving = "battery"
+# A notification when a command took this many seconds and the window does not have the focus;
+# 0 for never. The shell has to tell KRT about commands, see the README.
+notify_after = 0
 
 [window]
 columns = 100
@@ -57,13 +60,22 @@ mask = 0
 noise = 0
 flicker = 0
 
+# Volume of each sound from 0 (off) to 1. Needs pw-cat, pacat or aplay.
+[sound]
+# The tube is switched on when the window opens.
+start = 0
+# Each key.
+keys = 0
+# The mains, as long as the window has the focus and no power is saved. Costs a little power.
+hum = 0
+
 # More shortcuts, and "none" to leave a key to programs. The usual ones stay otherwise.
 # Modifiers are ctrl, alt and shift. Keys are characters, f1 to f12, space, plus, enter, tab,
 # backspace, escape, up, down, left, right, home, end, insert, delete, pageup and pagedown.
 # Write the character that appears, so ctrl+@ and not ctrl+shift+2, and Latin letters also for
 # keyboards with others. Keys that only add an accent to the next letter do not work.
-# Actions: copy, paste, search, select, labels, zoom-in, zoom-out, zoom-reset, page-up, page-down, top,
-# bottom, none.
+# Actions: copy, paste, search, select, labels, previous-prompt, next-prompt, copy-output,
+# new-window, zoom-in, zoom-out, zoom-reset, page-up, page-down, top, bottom, none.
 [keys]
 # "alt+c" = "copy"
 # "ctrl+shift+f" = "none"

@@ -118,6 +118,96 @@ kill $pid
 wait $pid || true
 [ "$(cat /tmp/selected)" = "typed" ] || fail "the program got keys for selecting"
 
+# The shell tells about its commands. Without the focus the end of a long one is announced.
+mkdir -p /tmp/fake /tmp/home
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > /tmp/announced\n' > /tmp/fake/notify-send
+chmod +x /tmp/fake/notify-send
+printf 'PS1="> "\n. %s/assets/shell/krt.bash\n' "$PWD" > /tmp/home/.bashrc
+printf 'notify_after = 2\nbanner = false\nshell = ["bash", "-i"]\n' > /tmp/shell.toml
+HOME=/tmp/home PATH=/tmp/fake:$PATH "$krt" -c /tmp/shell.toml -d /usr/share > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 3
+wtype -s 300 'seq 3' -s 100 -k Return
+sleep 0.5
+wtype -s 300 'seq 100' -s 100 -k Return
+sleep 1
+wtype -s 300 -M ctrl -M shift -k y -m shift -m ctrl
+sleep 0.5
+[ "$(wl-paste -n | tr '\n' ' ')" = "$(seq -s ' ' 100)" ] || [ "$(wl-paste -n)" = "$(seq 100)" ] || fail "the output is not copied: $(wl-paste -n | head -3)"
+wtype -s 300 -M ctrl -M shift -k Up -k Up -m shift -m ctrl
+sleep 0.5
+grim "$out/prompt.png"
+# The focus lasts as long as the virtual keyboard.
+wtype -s 300 'sleep 3' -s 100 -k Return -s 4000 -k Shift_L
+[ ! -e /tmp/announced ] || fail "a command is announced although the window has the focus"
+# Another window in the same directory. It takes the focus.
+wtype -s 300 'cd /usr/lib && (sleep 5; false)' -s 100 -k Return
+sleep 0.5
+# Holding the keys opens one window and not many.
+wtype -s 300 -M ctrl -M shift -P n -s 1200 -p n -m shift -m ctrl
+sleep 3
+[ "$(pgrep -x krt | wc -l)" = 2 ] || fail "there are $(pgrep -x krt | wc -l) windows"
+wtype -s 300 'pwd > /tmp/directory' -s 100 -k Return
+sleep 3
+[ "$(cat /tmp/directory)" = /usr/lib ] || fail "the new window is in $(cat /tmp/directory)"
+grep -q "Command failed" /tmp/announced || fail "the end of a long command is not announced"
+wtype -s 300 'exit' -s 100 -k Return
+sleep 1
+kill $pid
+wait $pid || true
+
+# Sounds go to a player, which ends after a while of silence and with the window.
+printf '#!/bin/sh\necho $$ >> /tmp/players\necho "$*" > /tmp/player-arguments\nexec cat >> /tmp/samples\n' > /tmp/fake/pw-cat
+chmod +x /tmp/fake/pw-cat
+loud() { od -An -v -t d2 -w2 /tmp/samples | awk '$1 > 300 || $1 < -300 { loud++ } END { print loud + 0 }'; }
+PATH=/tmp/fake:$PATH "$krt" -e cat > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 2
+wtype -s 300 'quiet'
+sleep 1
+kill $pid
+wait $pid || true
+[ ! -e /tmp/players ] || fail "there are sounds that nobody wanted"
+printf '[sound]\nkeys = 1\n' > /tmp/sound.toml
+PATH=/tmp/fake:$PATH "$krt" -c /tmp/sound.toml -e cat > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 2
+[ ! -e /tmp/players ] || fail "a player runs before there is a sound"
+wtype -s 300 'a'
+sleep 1
+[ "$(loud)" -gt 50 ] || fail "a key is not heard: $(loud)"
+grep -q 'role = "KRT"' /tmp/player-arguments || fail "sounds share the volume of others"
+printf '[sound]\nstart = 1\n' > /tmp/sound.toml
+PATH=/tmp/fake:$PATH "$krt" -c /tmp/sound.toml -e cat > "$out/krt2.log" 2>&1 &
+second=$!
+before=$(loud)
+sleep 3
+[ "$(loud)" -gt $((before + 1000)) ] || fail "the start is not heard"
+kill $second $pid
+wait $second $pid || true
+sleep 0.5
+for player in $(cat /tmp/players); do
+    [ ! -e "/proc/$player" ] || fail "a player goes on without its window"
+done
+
+# A player that is stuck does not outlive the window, and the next one is tried.
+printf '#!/bin/sh\necho $$ >> /tmp/stuck\nexec sleep 777\n' > /tmp/fake/pw-cat
+printf '#!/bin/sh\necho $$ >> /tmp/stuck\nexec cat > /tmp/samples\n' > /tmp/fake/pacat
+chmod +x /tmp/fake/pacat
+: > /tmp/samples
+printf '[sound]\nhum = 1\n' > /tmp/sound.toml
+PATH=/tmp/fake:$PATH "$krt" -c /tmp/sound.toml -e cat > "$out/krt.log" 2>&1 &
+pid=$!
+sleep 1
+wtype -s 5000 -k Shift_L
+[ "$(loud)" -gt 1000 ] || fail "the second player is not used: $(loud)"
+kill $pid
+wait $pid || true
+sleep 1
+for player in $(cat /tmp/stuck); do
+    [ ! -e "/proc/$player" ] || fail "a stuck player goes on without its window"
+done
+
 # Enter opens the address at the cursor, the real one and not what the text says.
 mkdir -p /tmp/fake
 printf '#!/bin/sh\necho "$1" > /tmp/opened\n' > /tmp/fake/xdg-open
@@ -157,6 +247,11 @@ sleep 1
 wtype -s 300 -k Return
 sleep 1
 [ "$(cat /tmp/opened)" = "https://real.example/x" ] || fail "Enter does not open it after that"
+# Also if the key is held: it does not move the cursor away.
+: > /tmp/opened
+wtype -s 300 -M ctrl -M shift -k o -m shift -m ctrl -s 300 -P s -s 1500 -p s -s 300 -k Return
+sleep 1
+[ "$(cat /tmp/opened)" = "https://real.example/x" ] || fail "a held key moves on from what it chose"
 # In the mode, which goes on.
 wtype -s 300 -M ctrl -M shift -k space -m shift -m ctrl -s 300 f -s 300 d
 sleep 1

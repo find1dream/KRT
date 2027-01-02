@@ -1,6 +1,7 @@
 //! Packs glyph images into one texture.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tracing::debug;
 
@@ -10,6 +11,8 @@ use crate::font::{Fonts, Glyph, GlyphKey, Lookup, Metrics};
 pub(super) const SIZE: u32 = 2048;
 /// Rows for coloured glyphs, which take much room: ordinary text has the rest for itself.
 const COLORED_END: u32 = SIZE / 4 * 3;
+/// More emoji of several characters than one screen shows. Programs can make up any number.
+const MAX_SEQUENCES: usize = 20_000;
 
 /// A glyph in the atlas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +27,16 @@ pub(super) struct Placed {
     /// Position in the atlas.
     pub x: u32,
     pub y: u32,
+}
+
+/// The picture of an emoji of several characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sequence {
+    Placed(Placed),
+    /// It may come later.
+    Pending,
+    /// No font has it, or there is no room.
+    Missing,
 }
 
 /// Pixels that still have to be copied to the texture.
@@ -42,6 +55,8 @@ struct Slot {
     placed: Option<Placed>,
     /// It did not fit.
     refused: bool,
+    /// The font thread has not delivered it yet.
+    pending: bool,
     /// Last frame that showed the character.
     used: u64,
 }
@@ -82,6 +97,8 @@ impl Shelves {
 pub struct Glyphs {
     fonts: Fonts,
     slots: HashMap<GlyphKey, Slot>,
+    /// Numbers of emoji that have several characters.
+    sequences: HashMap<Arc<str>, u32>,
     shelves: Shelves,
     uploads: Vec<Upload>,
     /// A glyph found no room since the atlas was emptied.
@@ -97,6 +114,7 @@ impl Glyphs {
         Self {
             fonts,
             slots: HashMap::new(),
+            sequences: HashMap::new(),
             shelves: Shelves::default(),
             uploads: Vec::new(),
             overflowed: false,
@@ -134,6 +152,7 @@ impl Glyphs {
                 Slot {
                     placed,
                     refused,
+                    pending: false,
                     used,
                 },
             );
@@ -153,18 +172,22 @@ impl Glyphs {
     }
 
     pub(super) fn get(&mut self, key: GlyphKey) -> Option<Placed> {
+        self.find(key, |fonts| fonts.glyph(key))
+    }
+
+    fn find(&mut self, key: GlyphKey, ask: impl FnOnce(&mut Fonts) -> Lookup) -> Option<Placed> {
         if let Some(slot) = self.slots.get_mut(&key) {
             slot.used = self.frame;
             self.incomplete |= slot.refused;
             return slot.placed;
         }
-        let (placed, refused) = match self.fonts.glyph(key) {
+        let (placed, refused, pending) = match ask(&mut self.fonts) {
             Lookup::Ready(glyph) => {
                 let wanted = glyph.width > 0 && glyph.height > 0;
                 let placed = self.place(glyph);
-                (placed, wanted && placed.is_none())
+                (placed, wanted && placed.is_none(), false)
             }
-            Lookup::Pending => (None, false),
+            Lookup::Pending => (None, false, true),
         };
         let used = self.frame;
         self.incomplete |= refused;
@@ -173,10 +196,44 @@ impl Glyphs {
             Slot {
                 placed,
                 refused,
+                pending,
                 used,
             },
         );
         placed
+    }
+
+    /// The picture of an emoji of several characters.
+    pub(super) fn sequence(&mut self, text: &str) -> Sequence {
+        let Some(first) = text.chars().next() else {
+            return Sequence::Missing;
+        };
+        let number = match self.sequences.get(text) {
+            Some(number) => *number,
+            None if self.sequences.len() >= MAX_SEQUENCES => {
+                // Makes room if most of them are not needed any more.
+                self.overflowed = true;
+                return Sequence::Missing;
+            }
+            None => {
+                let number = self.sequences.len() as u32 + 1;
+                self.sequences.insert(text.into(), number);
+                number
+            }
+        };
+        let key = GlyphKey {
+            c: first,
+            bold: false,
+            italic: false,
+            wide: true,
+            sequence: number,
+        };
+        let placed = self.find(key, |fonts| fonts.sequence(key, text.into()));
+        match placed {
+            Some(placed) => Sequence::Placed(placed),
+            None if self.slots.get(&key).is_some_and(|slot| slot.pending) => Sequence::Pending,
+            None => Sequence::Missing,
+        }
     }
 
     /// Finds room for a glyph. Returns nothing for blank glyphs and if the atlas is full.
@@ -237,6 +294,7 @@ impl Glyphs {
         // Otherwise they would be delivered twice, as they are requested again.
         self.fonts.forget_pending();
         self.slots.clear();
+        self.sequences.clear();
         self.shelves = Shelves::default();
         self.uploads.clear();
         self.overflowed = false;
@@ -287,6 +345,7 @@ mod tests {
             bold: false,
             italic: false,
             wide: true,
+            sequence: 0,
         };
         glyphs.begin_frame();
         for c in ['中'].into_iter().chain(('\u{f0000}'..).take(20_000)) {
@@ -331,6 +390,7 @@ mod tests {
                 bold: false,
                 italic: false,
                 wide: false,
+                sequence: 0,
             };
             text.chars()
                 .filter(|c| glyphs.get(key(*c)).is_some())
@@ -366,6 +426,7 @@ mod tests {
                     bold: false,
                     italic: false,
                     wide: true,
+                    sequence: 0,
                 };
                 glyphs.get(key).is_some()
             });

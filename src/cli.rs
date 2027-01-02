@@ -15,6 +15,8 @@ Options:
   -d, --directory DIR    Start in this directory
   -e, --command COMMAND  Run a command instead of the shell; takes all remaining
                          arguments and must come last
+      --integration SHELL
+                         Print what tells KRT about commands, for zsh or bash
   -h, --help             Show this help
   -V, --version          Show the version
 ";
@@ -29,6 +31,8 @@ pub const VERSION: &str = concat!(
 pub enum Invocation {
     Help,
     Version,
+    /// Print this text, which a shell runs.
+    Integration(&'static str),
     Run(Options),
 }
 
@@ -52,6 +56,18 @@ where
         match arg {
             Short('h') | Long("help") => return Ok(Invocation::Help),
             Short('V') | Long("version") => return Ok(Invocation::Version),
+            Long("integration") => {
+                return match parser.value()?.to_str() {
+                    Some("zsh") => Ok(Invocation::Integration(include_str!(
+                        "../assets/shell/krt.zsh"
+                    ))),
+                    Some("bash") => Ok(Invocation::Integration(include_str!(
+                        "../assets/shell/krt.bash"
+                    ))),
+                    Some("fish") => Err("fish needs no integration, it has one".into()),
+                    _ => Err("integration is for zsh or bash".into()),
+                };
+            }
             Short('c') | Long("config") => options.config = Some(parser.value()?.into()),
             Short('d') | Long("directory") => {
                 options.command.directory = Some(parser.value()?.into());
@@ -94,6 +110,20 @@ mod tests {
             ("--version", Invocation::Version),
         ] {
             assert_eq!(parse([OsString::from(arg)]).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn integration_is_for_known_shells() {
+        let parse = |shell: &str| parse(["--integration", shell].map(OsString::from));
+        for shell in ["zsh", "bash"] {
+            let Ok(Invocation::Integration(text)) = parse(shell) else {
+                panic!("nothing for {shell}");
+            };
+            assert!(text.contains("133;A") && text.contains("133;C") && text.contains("133;D"));
+        }
+        for shell in ["fish", "tcsh", ""] {
+            assert!(parse(shell).is_err(), "{shell}");
         }
     }
 

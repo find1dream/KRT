@@ -47,18 +47,20 @@ impl Flags {
     }
 }
 
-/// Zero-width characters attached to a cell. The number is capped so that hostile output
-/// cannot grow a cell without bound.
+/// Further characters of a cell: zero-width ones, and what belongs to the same emoji. That is
+/// enough for two people of different colours with a heart and a kiss between them. The number
+/// is capped so that hostile output cannot grow a cell without bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Marks([Option<char>; 4]);
+pub struct Marks([Option<char>; 10]);
 
 impl Marks {
     pub fn iter(&self) -> impl Iterator<Item = char> + '_ {
         self.0.iter().copied().flatten()
     }
 
-    fn push(&mut self, mark: char) {
-        if let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) {
+    fn push(&mut self, mark: char, limit: usize) {
+        let mut slots = self.0.iter_mut().take(limit);
+        if let Some(slot) = slots.find(|slot| slot.is_none()) {
             *slot = Some(mark);
         }
     }
@@ -107,9 +109,20 @@ impl Cell {
         }
     }
 
+    /// How many marks fit. Only emoji need many.
+    fn limit(&self) -> usize {
+        if self.c >= '\u{2190}' { 10 } else { 4 }
+    }
+
+    /// Whether another mark would be kept.
+    pub fn has_room(&self) -> bool {
+        self.marks().count() < self.limit()
+    }
+
     pub fn add_mark(&mut self, mark: char) {
+        let limit = self.limit();
         let extra = self.extra.get_or_insert_default();
-        extra.marks.push(mark);
+        extra.marks.push(mark, limit);
         // They say something else now.
         extra.tile = None;
     }

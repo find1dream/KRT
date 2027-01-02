@@ -1,5 +1,6 @@
 //! A terminal connected to a running program.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tracing::warn;
@@ -123,6 +124,11 @@ impl Session {
     /// When [`Session::poll`] has to be called again even without a notification.
     pub fn deadline(&self) -> Option<Instant> {
         self.drain_until
+    }
+
+    /// Where the program in the foreground is, or else the one that was started.
+    pub fn directories(&self) -> Vec<PathBuf> {
+        self.pty.directories()
     }
 
     /// Sends input to the program. Input that cannot be queued is dropped with a warning.

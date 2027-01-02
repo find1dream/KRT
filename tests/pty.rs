@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use krt::pty::{Command, Pty, PtyError};
 use krt::session::{Progress, Session};
-use krt::term::{ReportedColors, Size};
+use krt::term::{Event, ReportedColors, Size};
 
 const COLORS: ReportedColors = ReportedColors {
     foreground: [255; 3],
@@ -296,4 +296,148 @@ fn the_size_in_pixels_is_known_from_the_start() {
     let text = session.terminal.screen_text();
     assert!(text.contains("<24 80 720 432>"), "{text}");
     assert!(session.terminal.screen_text().contains("[4;432;720t"));
+}
+
+#[test]
+fn the_directory_is_that_of_the_program_in_the_foreground() {
+    let mut session = start("cd /usr/share && printf ready && exec sleep 20");
+    poll_until(&mut session, "the directory", |session, _| {
+        session.terminal.screen_text().contains("ready")
+    });
+    assert_eq!(session.directories()[0], std::path::Path::new("/usr/share"));
+    // A shell that waits for another one.
+    let mut session = start("set -m; cd /usr; (cd /usr/share && printf ready && sleep 20)");
+    poll_until(&mut session, "the directory", |session, _| {
+        session.terminal.screen_text().contains("ready")
+    });
+    assert_eq!(session.directories()[0], std::path::Path::new("/usr/share"));
+}
+
+/// Runs an interactive shell with the lines that the README recommends. `setup` comes before.
+fn integrated(shell: &str, setup: &str) -> Session {
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("krt-{shell}-{}-{number}", std::process::id());
+    let home = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&home).expect("a writable directory");
+    let marks = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shell/krt.");
+    let setup = format!("PS1='> '\n{setup}\n. {marks}{shell}\n");
+    for file in [".zshrc", ".bashrc"] {
+        std::fs::write(home.join(file), &setup).expect("a writable directory");
+    }
+    let home = format!("HOME={}", home.display());
+    let argv = ["env", &home, "LC_ALL=C.UTF-8", shell, "-i"];
+    let command = Command {
+        argv: argv.map(Into::into).into(),
+        directory: None,
+    };
+    Session::spawn(&command, Size::new(60, 8), 1000, COLORS, || {}).expect("the shell starts")
+}
+
+/// Runs a line and waits for the next prompt. Returns what was told about commands.
+fn run_line(session: &mut Session, line: &str) -> Vec<Event> {
+    let ready = |session: &Session| session.terminal.screen_text().ends_with('>');
+    poll_until(session, "a prompt", |session, _| ready(session));
+    session.terminal.take_events();
+    session.write(format!("{line}\n").into());
+    let mut events = Vec::new();
+    let mut ended = false;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        session.poll(TICK, TICK);
+        // Before the terminal handles more than one of them.
+        for event in session.terminal.take_events() {
+            ended |= matches!(event, Event::CommandEnded { .. });
+            if matches!(event, Event::CommandStarted | Event::CommandEnded { .. }) {
+                events.push(event);
+            }
+        }
+        let text = session.terminal.screen_text();
+        let echoed = text
+            .lines()
+            .last()
+            .is_some_and(|last| last != format!("> {line}"));
+        if ended && echoed && ready(session) {
+            return events;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {line}: {text}"
+        );
+    }
+}
+
+const SHELLS: [&str; 2] = ["zsh", "bash"];
+
+#[test]
+fn shells_tell_about_commands() {
+    for shell in SHELLS {
+        let mut session = integrated(shell, "");
+        let events = run_line(&mut session, "sleep 0.3; (exit 3)");
+        let failed = Event::CommandEnded { failed: true };
+        assert_eq!(events, [Event::CommandStarted, failed], "{shell}");
+        let events = run_line(&mut session, "seq 20; sleep 0.3");
+        let ended = Event::CommandEnded { failed: false };
+        assert_eq!(events, [Event::CommandStarted, ended], "{shell}");
+        let output = session.terminal.last_output().unwrap();
+        assert!(
+            output.starts_with("1\n2\n") && output.ends_with("\n20"),
+            "{shell}: {output}"
+        );
+        // A missing line end is the shell's problem.
+        run_line(&mut session, "printf foo; sleep 0.3");
+        assert_eq!(session.terminal.last_output().unwrap(), "foo", "{shell}");
+        let mut prompts = Vec::new();
+        while prompts.len() < 9 && session.terminal.show_previous_prompt() {
+            let cells = session.terminal.view_row(0).cells.iter();
+            prompts.push(cells.map(|cell| cell.c).collect::<String>());
+        }
+        let found = prompts.iter().any(|prompt| prompt.starts_with("> seq 20"));
+        assert!(found, "{shell}: {prompts:?}");
+    }
+}
+
+/// Others change the prompt each time too, and want to know how the command ended.
+#[test]
+fn marks_get_along_with_other_setups() {
+    let again = concat!("\n. ", env!("CARGO_MANIFEST_DIR"), "/assets/shell/krt.");
+    let theme = "theme() { seen=$?; PS1=\"$seen> \"; }; ";
+    for (shell, setup) in [
+        ("zsh", format!("{theme} precmd_functions=(theme)")),
+        ("bash", format!("{theme} PROMPT_COMMAND=theme")),
+        ("bash", format!("{theme} PROMPT_COMMAND=(true theme)")),
+        (
+            "bash",
+            format!("{theme} set -u; PROMPT_COMMAND='theme; true;'"),
+        ),
+        (
+            "bash",
+            format!("{theme} PROMPT_COMMAND=theme{again}bash\nPROMPT_COMMAND=theme"),
+        ),
+        (
+            "zsh",
+            format!("{theme} precmd_functions=(theme){again}zsh\nprecmd_functions=(theme)"),
+        ),
+    ] {
+        let mut session = integrated(shell, &setup);
+        run_line(&mut session, "sleep 0.3; (exit 3)");
+        let text = session.terminal.screen_text();
+        assert!(text.ends_with("3>"), "{shell} {setup}: {text}");
+        run_line(&mut session, "echo fine; sleep 0.3");
+        assert_eq!(
+            session.terminal.last_output().as_deref(),
+            Some("fine"),
+            "{shell} {setup}"
+        );
+    }
+}
+
+/// The marks do not end a shell that ends at the first error, nor look like one.
+#[test]
+fn marks_are_no_errors() {
+    let mut session = integrated("bash", "trap 'echo trapped' ERR; set -e");
+    run_line(&mut session, "! true; sleep 0.3");
+    run_line(&mut session, "! sleep 0.3");
+    let text = session.terminal.screen_text();
+    assert!(!text.contains("trapped"), "{text}");
 }

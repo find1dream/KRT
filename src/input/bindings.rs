@@ -80,12 +80,16 @@ impl<'de> Deserialize<'de> for Bindings {
     }
 }
 
-const ACTIONS: [(&str, Shortcut); 12] = [
+const ACTIONS: [(&str, Shortcut); 16] = [
     ("copy", Shortcut::Copy),
     ("paste", Shortcut::Paste),
     ("search", Shortcut::Search),
     ("select", Shortcut::Select),
     ("labels", Shortcut::Labels),
+    ("previous-prompt", Shortcut::PreviousPrompt),
+    ("next-prompt", Shortcut::NextPrompt),
+    ("copy-output", Shortcut::CopyOutput),
+    ("new-window", Shortcut::NewWindow),
     ("zoom-in", Shortcut::ZoomIn),
     ("zoom-out", Shortcut::ZoomOut),
     ("zoom-reset", Shortcut::ZoomReset),

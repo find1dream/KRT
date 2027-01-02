@@ -265,3 +265,35 @@
     label. Ctrl+Shift+O still opens, so that both take one step.
 75. **Selected text has a little light behind it and keeps its colour.** In reverse, as it was, many
     lines were far too bright, which the user noticed. The cursor stays in reverse.
+76. **Emoji of several characters are one, two columns wide,** as in kitty, foot and Ghostty: flags,
+    skin colours, people and things joined by U+200D, and characters that U+FE0F turns into
+    pictures. Programs that add up the widths of the parts may put the cursor elsewhere; those
+    that ask for mode 2027 learn that it is always on. Characters only join if nothing but text
+    came between them, so a program that moves the cursor never changes what is there. If two
+    emoji are joined that no font has together, only the first one is shown, and copying gives both. Repeating
+    the last character (CSI b) repeats only the first part.
+77. **`skrifa` reads the ligatures of emoji fonts.** It was in the program already, below `swash`. The
+    shaper of `swash` 0.2.11 overflows when a font removes a glyph, as for a flag that does not
+    exist, and any output can contain one; a panic ends the whole terminal. Looking up ligatures
+    in order is all that emoji fonts need. Without one, flags show their letters.
+78. **Shells are not changed behind the user's back.** `krt --integration zsh` prints a few lines
+    that the user loads, instead of KRT starting the shell in another way. The marks are those of
+    OSC 133, which fish sends by itself. Any output can contain them; all it gains is a wrong place
+    to scroll to, a wrong text when the user copies the output, or a notification with a fixed text.
+79. **Notifications use `notify-send`,** as addresses use `xdg-open`, instead of a D-Bus library.
+    Without it nothing happens but a line in the log. KRT measures the time itself.
+80. **A new window starts where the program in the foreground is,** which the system knows, and not
+    where output says (OSC 7): that needs help from the shell and can name another machine.
+81. **Sounds are made by KRT and played by `pw-cat`, `pacat` or `aplay`,** whichever is there, through
+    a pipe. An audio library such as `cpal` would have to be linked, and KRT would not start where
+    it is missing. The pipe is kept small so that a key is heard at once. The player runs only
+    while there is something to hear and four seconds longer. It says that it is KRT: as a
+    "notification" it would share a volume that the user may have turned down for others.
+82. **All sounds are off unless the user wants them.** Every key sounds alike but for a random
+    pitch, so that nobody can hear what is typed. Only the window with the focus hums, and none
+    while saving power.
+83. **What is not needed for a terminal is off by default and costs nothing then:** sounds,
+    notifications, transparency, noise, flicker. Shortcuts cost nothing until they are used.
+84. **Power is saved on battery by default.** The user wants the lowest consumption above all. A
+    desktop computer looks as before; waiting for the kernel's events costs nothing. `false`
+    brings the full picture back on battery.

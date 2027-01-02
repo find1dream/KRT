@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use unicode_width::UnicodeWidthChar;
 
 use super::raster::{self, Request};
-use super::{FontError, Glyph, GlyphKey, glyph_id};
+use super::{FontError, Glyph, GlyphKey, glyph_id, sequence};
 
 /// Glyphs waiting to be drawn; if there are more, the oldest are given up.
 const MAX_WAITING: usize = 4096;
@@ -288,6 +288,9 @@ impl Finder {
     }
 
     fn draw(&mut self, request: &Request) -> Glyph {
+        if let Some(text) = &request.text {
+            return self.draw_sequence(text, request);
+        }
         let c = request.key.c;
         if let Some(found) = self.found.get(&c) {
             let glyph = found.and_then(|face| self.draw_with(face, request));
@@ -309,6 +312,25 @@ impl Finder {
         }
         debug!("a character is missing from every font");
         self.found.insert(c, None);
+        Glyph::default()
+    }
+
+    /// Blank unless a font has one picture for all characters together.
+    fn draw_sequence(&mut self, text: &str, request: &Request) -> Glyph {
+        for (index, face) in self.emoji.iter().enumerate() {
+            let context = &mut self.context;
+            let draw = |data: &[u8], face: u32| {
+                let font = FontRef::from_index(data, face as usize)?;
+                let id = [index as u64, 1];
+                let glyph = sequence::glyph(data, face, text)?;
+                let drawn = raster::draw(context, font, id, glyph, request);
+                (!drawn.coverage.is_empty()).then_some(drawn)
+            };
+            if let Some(glyph) = self.database.with_face_data(*face, draw).flatten() {
+                return glyph;
+            }
+        }
+        debug!("no font has a picture for a sequence");
         Glyph::default()
     }
 
@@ -344,7 +366,9 @@ mod tests {
                 bold: false,
                 italic: false,
                 wide: false,
+                sequence: 0,
             },
+            text: None,
             pixels: 20.0,
             metrics: crate::font::Metrics {
                 cell: (11, 20),

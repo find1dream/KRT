@@ -138,7 +138,10 @@ pub(super) fn at(grid: &Grid, line: u64, col: usize) -> Option<Link> {
             span: span(&cells)?,
         });
     }
-    let in_address = |line: u64, col: usize| character(grid, line, col).is_some_and(is_address);
+    let in_address = |line: u64, col: usize| {
+        let cell = grid.line(line).and_then(|row| row.cells.get(col));
+        cell.is_some_and(is_part)
+    };
     let (cells, here) = around(grid, (line, col), in_address);
     let text: String = cells
         .iter()
@@ -180,10 +183,10 @@ fn find(text: &str) -> Vec<Range<usize>> {
 pub(super) fn in_cells(cells: &[&Cell]) -> Vec<(Range<usize>, Arc<str>)> {
     let mut found = Vec::new();
     let mut start = 0;
-    for run in cells.chunk_by(|a, b| is_address(a.c) == is_address(b.c)) {
+    for run in cells.chunk_by(|a, b| is_part(a) == is_part(b)) {
         let text: String = run.iter().map(|cell| cell.c).collect();
         // Everything that is not part of an address may be longer than a byte.
-        if is_address(run[0].c) {
+        if is_part(run[0]) {
             let addresses = find(&text).into_iter();
             let addresses = addresses.filter(|range| is_fine(&text[range.clone()]));
             found.extend(addresses.map(|range| {
@@ -198,6 +201,11 @@ pub(super) fn in_cells(cells: &[&Cell]) -> Vec<(Range<usize>, Arc<str>)> {
 
 fn character(grid: &Grid, line: u64, col: usize) -> Option<char> {
     Some(grid.line(line)?.cells.get(col)?.c)
+}
+
+/// Digits with two columns are emoji.
+fn is_part(cell: &Cell) -> bool {
+    is_address(cell.c) && !cell.flags.contains(Flags::WIDE)
 }
 
 /// Chinese and Japanese text follows addresses without a space, so only ASCII counts.

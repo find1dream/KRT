@@ -1,5 +1,7 @@
 //! Turns font outlines and bitmaps into glyph images.
 
+use std::sync::Arc;
+
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Angle, Format, Transform};
@@ -10,9 +12,11 @@ use super::{Glyph, GlyphKey, Metrics};
 /// Part of the square above the baseline in Chinese, Japanese and Korean fonts.
 const SQUARE_ASCENT: f32 = 0.88;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Request {
     pub key: GlyphKey,
+    /// All characters of an emoji that has more than one.
+    pub text: Option<Arc<str>>,
     pub pixels: f32,
     pub metrics: Metrics,
 }

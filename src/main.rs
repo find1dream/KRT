@@ -21,6 +21,10 @@ fn main() -> ExitCode {
             print!("{}", cli::VERSION);
             return ExitCode::SUCCESS;
         }
+        Invocation::Integration(text) => {
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
         Invocation::Run(options) => options,
     };
     tracing_subscriber::fmt()
@@ -44,6 +48,7 @@ fn run(options: Options) -> anyhow::Result<()> {
     krt::app::run(
         config,
         Config::path(options.config.as_deref()),
+        options.config,
         options.command,
     )?;
     Ok(())

@@ -19,7 +19,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::banner::{self, Banner};
 use crate::bar::{self, Bar};
 use crate::clipboard::{self, Board, Clipboard};
-use crate::config::{Config, ConfigError, Effects, FontConfig, FontSize, PowerSaving};
+use crate::config::{Config, ConfigError, Effects, FontConfig, FontSize, Level, PowerSaving};
 use crate::font::{FontError, Fonts};
 use crate::frame::{FrameClock, Wake};
 use crate::geometry::{Curvature, Layout};
@@ -27,12 +27,16 @@ use crate::input::ime::Composer;
 use crate::input::keyboard::{Key, Shortcut, Special, Typed, latin_key};
 use crate::input::{Modifiers, mouse, paste};
 use crate::labels::{Choice, Label, Labels, Target, What};
+use crate::notify::{self, Running};
 use crate::open;
 use crate::pty::{Command, PtyError};
 use crate::render::{self, Glyphs, Gpu, Moment, Overlay, RenderError, Renderer, Scene};
 use crate::select::{Outcome, Selecting};
 use crate::session::{Progress, Session};
-use crate::term::{Anchor, Event, Link, MouseMode, Place, Point, Seek, SelectionKind, Size};
+use crate::sound::{Player, Sound};
+use crate::term::{
+    Anchor, Event, Link, MouseMode, Place, Point, Seek, SelectionKind, Size, Terminal,
+};
 use crate::theme::Theme;
 use crate::tube::Tube;
 use crate::watch;
@@ -113,6 +117,7 @@ impl Mailbox {
 pub fn run(
     config: Config,
     config_path: Option<PathBuf>,
+    config_file: Option<PathBuf>,
     mut command: Command,
 ) -> Result<(), AppError> {
     // Someone who runs a specific command wants to see that.
@@ -166,11 +171,16 @@ pub fn run(
         labels: None,
         briefly: None,
         key_was_taken: false,
+        key_is_done: false,
         ime_allowed: true,
         ime_area: None,
         modifiers: Modifiers::default(),
         pointer: Pointer::default(),
         focused: false,
+        running: Running::default(),
+        player: None,
+        hum: 0.0,
+        config_file,
         sync_since: None,
         view: None,
         gpu_number: 0,
@@ -269,6 +279,8 @@ struct App {
     briefly: Option<Briefly>,
     /// The last key was pressed while the keyboard selected.
     key_was_taken: bool,
+    /// It chose a label and does nothing else while it is held.
+    key_is_done: bool,
     ime_allowed: bool,
     /// What the input method knows about the place of the cursor.
     ime_area: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
@@ -278,6 +290,13 @@ struct App {
     modifiers: Modifiers,
     pointer: Pointer,
     focused: bool,
+    running: Running,
+    /// Once there was something to hear.
+    player: Option<Player>,
+    /// Volume of the hum at the moment.
+    hum: f32,
+    /// The one that was asked for, for other windows.
+    config_file: Option<PathBuf>,
     /// When the program started the synchronized update in progress.
     sync_since: Option<Instant>,
     view: Option<View>,
@@ -613,6 +632,13 @@ impl App {
                     Some(text) => self.clipboard.copy(Board::Clipboard, text),
                     None => debug!("ignored a malformed clipboard request"),
                 },
+                Event::CommandStarted => self.running.start(Instant::now()),
+                Event::CommandEnded { failed } => {
+                    let took = self.running.end(Instant::now(), self.config.notify_after);
+                    if let Some(took) = took.filter(|_| !self.focused) {
+                        notify::notify(took, failed);
+                    }
+                }
             }
         }
         progress != Progress::Ended
@@ -773,16 +799,20 @@ impl App {
 
     fn key_pressed(&mut self, event: &KeyEvent) {
         self.skip_banner();
+        if !event.repeat {
+            self.sound(Sound::Key, self.config.sound.keys);
+        }
         if self.composer.is_composing() {
             return;
         }
         if event.repeat {
             // It is still the key that chose or ended something, and not meant for the program.
-            if self.key_was_taken && self.selecting.is_none() {
+            if self.key_is_done || (self.key_was_taken && self.selecting.is_none()) {
                 return;
             }
         } else {
             self.key_was_taken = self.selecting.is_some();
+            self.key_is_done = false;
         }
         let text;
         let key = match &event.logical_key {
@@ -918,6 +948,18 @@ impl App {
                 self.labels = Some(labels);
                 self.clock.changed();
             }
+            Shortcut::PreviousPrompt => self.show_prompt(Terminal::show_previous_prompt),
+            Shortcut::NextPrompt => self.show_prompt(Terminal::show_next_prompt),
+            Shortcut::CopyOutput => {
+                if let Some(text) = terminal.last_output() {
+                    self.clipboard.copy(Board::Clipboard, text);
+                }
+            }
+            Shortcut::NewWindow => {
+                // One is enough, however long the keys are held.
+                self.key_is_done = true;
+                open::window(self.session.directories(), self.config_file.clone());
+            }
             Shortcut::PageUp => self.scroll(page),
             Shortcut::PageDown => self.scroll(-page),
             Shortcut::Top => self.scroll(isize::MAX),
@@ -940,6 +982,18 @@ impl App {
         if let Some(selecting) = &mut self.selecting {
             selecting.stay_in_view(terminal);
         }
+    }
+
+    fn show_prompt(&mut self, show: fn(&mut Terminal) -> bool) {
+        let terminal = &mut self.session.terminal;
+        if !show(terminal) {
+            return;
+        }
+        if let Some(selecting) = &mut self.selecting {
+            selecting.stay_in_view(terminal);
+        }
+        // They are for what was in the view.
+        self.drop_labels();
     }
 
     fn open_search(&mut self, origin: Option<(Place, bool)>) {
@@ -1010,6 +1064,7 @@ impl App {
 
     /// Opens or copies what has the label that was typed.
     fn choose(&mut self, target: Target, copy: bool) {
+        self.key_is_done = true;
         match target.what {
             What::Address { address, plain } if !copy => {
                 if !plain {
@@ -1177,6 +1232,8 @@ impl App {
             }
             Ime::Preedit(text, _) => {
                 if !text.is_empty() {
+                    // Keys do not arrive by themselves then.
+                    self.sound(Sound::Key, self.config.sound.keys);
                     self.skip_banner();
                     if !self.bar.is_searching() {
                         // It is shown at the cursor.
@@ -1186,6 +1243,7 @@ impl App {
                 self.composer.set_preedit(text)
             }
             Ime::Commit(text) => {
+                self.sound(Sound::Key, self.config.sound.keys);
                 self.skip_banner();
                 let bytes = self.composer.commit(&text);
                 if self.bar.is_searching() {
@@ -1415,6 +1473,39 @@ impl App {
         }
     }
 
+    fn sound(&mut self, sound: fn(f32) -> Sound, volume: Level) {
+        if volume.is_on() {
+            self.play(sound(volume.get()));
+        }
+    }
+
+    fn play(&mut self, sound: Sound) -> bool {
+        if self.player.is_none() {
+            match Player::start() {
+                Ok(player) => self.player = Some(player),
+                Err(error) => warn!(%error, "no sound"),
+            }
+        }
+        self.player
+            .as_ref()
+            .is_some_and(|player| player.play(sound))
+    }
+
+    /// Several windows that hum would be too much, and so would one that nobody looks at.
+    fn adjust_hum(&mut self) {
+        let heard = self.focused
+            && !self.tube.is_closing()
+            && !self.config.saves_power(self.on_battery == Some(true));
+        let wanted = if heard {
+            self.config.sound.hum.get()
+        } else {
+            0.0
+        };
+        if wanted != self.hum && self.play(Sound::Hum(wanted)) {
+            self.hum = wanted;
+        }
+    }
+
     fn is_animated(&self) -> bool {
         // Without any effect there is no tube.
         self.config.animation
@@ -1496,6 +1587,7 @@ impl ApplicationHandler<Message> for App {
                     // Its time starts when there is something to see.
                     self.banner = Banner::start(Instant::now());
                 }
+                self.sound(Sound::Start, self.config.sound.start);
                 if self.is_animated() {
                     self.tube = Tube::open(Instant::now());
                 }
@@ -1586,6 +1678,7 @@ impl ApplicationHandler<Message> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.adjust_hum();
         let now = Instant::now();
         if self.tube.is_closing() {
             // Nothing else matters any more.

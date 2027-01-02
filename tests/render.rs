@@ -719,6 +719,63 @@ fn a_link_is_underlined() {
 }
 
 #[test]
+fn a_mark_around_a_letter_is_drawn() {
+    let mut setup = Setup::new(8, 2);
+    let start = Instant::now();
+    loop {
+        let plain = setup.draw(&setup.terminal("\x1b[?25lA"), FOCUSED);
+        let marked = setup.draw(&setup.terminal("\x1b[?25lA\u{20e3}"), FOCUSED);
+        if plain.rgba != marked.rgba {
+            break;
+        }
+        // System fonts need a moment.
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the mark is missing"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        setup.glyphs.receive();
+    }
+}
+
+#[test]
+fn a_flag_is_one_picture() {
+    let mut setup = Setup::new(8, 2);
+    // No country has the second code, so its letters are shown next to each other.
+    let mut drawn = |text: &str| {
+        let text = format!("\x1b[?25l{text}");
+        let start = Instant::now();
+        let mut last = setup.draw(&setup.terminal(&text), FOCUSED);
+        let mut same = 0;
+        // System fonts need a moment.
+        while same < 20 || setup.light(&last, 0, 0, 2) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(60), "no emoji");
+            std::thread::sleep(Duration::from_millis(20));
+            setup.glyphs.receive();
+            let next = setup.draw(&setup.terminal(&text), FOCUSED);
+            same = if next.rgba == last.rgba { same + 1 } else { 0 };
+            last = next;
+        }
+        (
+            setup.light(&last, 0, 0, 1),
+            setup.light(&last, 0, 1, 1),
+            setup.light(&last, 0, 2, 2),
+        )
+    };
+    // Green, white and red.
+    let (left, right, after) = drawn("🇮🇹");
+    assert!(
+        left > 0 && right > 0 && after == 0,
+        "{left} {right} {after}"
+    );
+    let (left, right, after) = drawn("🇽🇽");
+    assert!(
+        left > 0 && right > 0 && after == 0,
+        "{left} {right} {after}"
+    );
+}
+
+#[test]
 fn emoji_have_their_colours_unless_the_screen_has_only_one() {
     let mut setup = Setup::new(20, 6);
     let mut hues = |mode| {

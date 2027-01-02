@@ -5,6 +5,7 @@
 //! [`Terminal::take_events`].
 
 mod cell;
+mod commands;
 mod grid;
 mod link;
 #[cfg(test)]
@@ -14,13 +15,15 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+use std::iter::once;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 use std::time::Instant;
 
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub use cell::{Cell, Color, Flags, Row};
+use commands::Commands;
 use grid::Insertion;
 pub use grid::{Grid, Point};
 pub use link::Link;
@@ -36,6 +39,10 @@ use crate::vt::{Action, Csi, Params, Parser};
 const MAX_REPLIES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 256;
 const TAB_WIDTH: usize = 8;
+/// Makes one emoji out of those around it.
+const JOINER: char = '\u{200d}';
+/// Asks for a picture instead of text.
+const EMOJI_STYLE: char = '\u{fe0f}';
 /// Rows that displaying one image can scroll at most.
 const MAX_IMAGE_SCROLL: usize = 500;
 
@@ -77,6 +84,12 @@ pub enum Event {
         /// For the primary selection instead of the clipboard.
         primary: bool,
         data: String,
+    },
+    /// The shell started a command.
+    CommandStarted,
+    /// The command is over and the shell is back.
+    CommandEnded {
+        failed: bool,
     },
 }
 
@@ -222,9 +235,14 @@ struct State {
     modes: Modes,
     cursor_shape: CursorShape,
     last_printed: Option<char>,
+    /// Nothing but text came since the last character, so the next one may belong to it.
+    may_join: bool,
     /// Width and height in pixels, zero while unknown.
     cell: (u32, u32),
     graphics: Graphics,
+    commands: Commands,
+    /// The shell started a command that did not end yet.
+    command_runs: bool,
     /// Belongs to the text that is printed next.
     link: Option<Arc<str>>,
     links: link::Store,
@@ -381,6 +399,46 @@ impl Terminal {
             line: self.view_line(row.min(self.size().rows() - 1)),
             col: cursor.col.min(self.size().cols() - 1),
         }
+    }
+
+    /// Scrolls to the last prompt above the first line of the view. Returns whether the shell
+    /// told where one is.
+    pub fn show_previous_prompt(&mut self) -> bool {
+        let top = self.view_line(0);
+        self.show_prompt(|commands| commands.before(top))
+    }
+
+    /// Scrolls to the next prompt below the first line of the view.
+    pub fn show_next_prompt(&mut self) -> bool {
+        let top = self.view_line(0);
+        self.show_prompt(|commands| commands.after(top))
+    }
+
+    fn show_prompt(&mut self, find: impl FnOnce(&Commands) -> Option<u64>) -> bool {
+        if self.state.on_alternate {
+            return false;
+        }
+        let Some(line) = find(&self.state.commands) else {
+            return false;
+        };
+        let rows = self.view_line(0) as i128 - i128::from(line);
+        self.scroll_view(isize::try_from(rows).unwrap_or(0));
+        true
+    }
+
+    /// What the last command that ended has written.
+    pub fn last_output(&self) -> Option<String> {
+        let (from, to) = self.state.commands.last_output()?;
+        let anchor = |place: Place| Anchor {
+            line: place.line,
+            col: place.col,
+            right_half: false,
+        };
+        let grid = &self.state.primary.grid;
+        let output = Selection::new(SelectionKind::Character, anchor(from), anchor(to), grid);
+        let mut text = output.text(grid)?;
+        text.truncate(text.trim_end_matches('\n').len());
+        (!text.is_empty()).then_some(text)
     }
 
     /// Scrolls no further than needed to have this line in the view.
@@ -613,9 +671,12 @@ impl State {
             modes: Modes::default(),
             cursor_shape: CursorShape::default(),
             last_printed: None,
+            may_join: false,
             colors,
             cell: (0, 0),
             graphics: Graphics::default(),
+            commands: Commands::default(),
+            command_runs: false,
             link: None,
             links: link::Store::default(),
             replies: Vec::new(),
@@ -671,9 +732,12 @@ impl State {
         if size == self.size {
             return;
         }
+        self.may_join = false;
         let primary = &mut self.primary;
         let mut anchors = self.graphics.anchors();
         let images = anchors.len();
+        anchors.extend(self.commands.anchors());
+        let marks = anchors.len();
         if !self.on_alternate {
             anchors.extend(places.iter().map(|place| (place.line, place.col)));
         }
@@ -681,9 +745,10 @@ impl State {
             .grid
             .reflow(size, primary.cursor.insertion(), &mut anchors);
         primary.cursor.insert_at(at, size);
-        for (place, (line, col)) in places.iter_mut().zip(anchors.drain(images..)) {
+        for (place, (line, col)) in places.iter_mut().zip(anchors.drain(marks..)) {
             **place = Place { line, col };
         }
+        self.commands.follow(&anchors.split_off(images));
         let grid = &primary.grid;
         if !anchors.is_empty() {
             let text = grid.lines_with_text();
@@ -694,6 +759,7 @@ impl State {
                 });
         }
         self.graphics.forget_before(false, grid.first_line());
+        self.commands.forget_before(grid.first_line());
         let alternate = &mut self.alternate;
         let old = alternate.cursor.insertion();
         let at = alternate.grid.crop(size, old);
@@ -723,6 +789,7 @@ impl State {
     }
 
     fn apply(&mut self, action: Action<'_>) {
+        self.may_join &= matches!(action, Action::Print(_));
         match action {
             Action::Print(c) => self.print(c),
             Action::Execute(byte) => self.execute(byte),
@@ -804,27 +871,124 @@ impl State {
         let width = if c == '\u{ad}' { Some(1) } else { c.width() };
         match width {
             None => {}
-            Some(0) => self.add_mark(c),
+            Some(0) => {
+                self.add_mark(c);
+                if c == EMOJI_STYLE && self.may_join && self.becomes_emoji() {
+                    self.widen();
+                }
+            }
+            Some(_) if self.may_join && self.joins(c) => {
+                self.add_mark(c);
+                self.widen();
+            }
             Some(width) => self.put(c, width > 1),
         }
     }
 
-    /// Attaches a zero-width character to the most recently written cell.
+    /// Attaches a character to the most recently written cell.
     fn add_mark(&mut self, mark: char) {
-        let cursor = *self.cursor();
-        let row = self.cursor_row();
-        let mut col = match (cursor.pending_wrap, cursor.at.col) {
-            (true, col) => col,
-            (false, 0) => return,
-            (false, col) => col - 1,
-        };
-        if row.cells[col].flags.contains(Flags::WIDE_SPACER) && col > 0 {
-            col -= 1;
+        if let Some(col) = self.last_col() {
+            self.cursor_row().cells[col].add_mark(mark);
         }
-        row.cells[col].add_mark(mark);
+    }
+
+    /// Where the character before the cursor begins.
+    fn last_col(&mut self) -> Option<usize> {
+        let cursor = *self.cursor();
+        let col = if cursor.pending_wrap {
+            cursor.at.col
+        } else {
+            cursor.at.col.checked_sub(1)?
+        };
+        let spacer = self.cursor_row().cells[col]
+            .flags
+            .contains(Flags::WIDE_SPACER);
+        Some(col - usize::from(spacer && col > 0))
+    }
+
+    /// Whether the last character and `c` are one emoji.
+    fn joins(&mut self, c: char) -> bool {
+        let is_letter = |c: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c);
+        let is_skin = |c: char| ('\u{1f3fb}'..='\u{1f3ff}').contains(&c);
+        // Most text ends here.
+        if c < '\u{2000}' {
+            return false;
+        }
+        let Some(col) = self.last_col() else {
+            return false;
+        };
+        let cell = &self.cursor_row().cells[col];
+        if is_letter(c) {
+            // Two letters are a flag.
+            return is_letter(cell.c) && cell.marks().next().is_none();
+        }
+        // Also those that are text by themselves, such as a heart.
+        let is_emoji = |c: char| c > '\u{2000}' && format!("{c}{EMOJI_STYLE}").width() == 2;
+        let continues = cell.marks().last() == Some(JOINER)
+            && (cell.flags.contains(Flags::WIDE) || is_emoji(cell.c) && is_emoji(c));
+        // What does not fit into the cell would be lost.
+        if !(is_skin(c) || continues) || !cell.has_room() {
+            return false;
+        }
+        // Only counts as one if the first part is a picture, which some programs leave out.
+        let style = (continues && !cell.flags.contains(Flags::WIDE)).then_some(EMOJI_STYLE);
+        let parts = once(cell.c).chain(style).chain(cell.marks()).chain(once(c));
+        let mut text: String = parts.collect();
+        // What asks for the picture of the last part may still come.
+        text.width() <= 2 || {
+            text.push(EMOJI_STYLE);
+            text.width() <= 2
+        }
+    }
+
+    /// Whether the last character is drawn as text and became a picture two columns wide.
+    fn becomes_emoji(&mut self) -> bool {
+        let Some(col) = self.last_col() else {
+            return false;
+        };
+        let cell = &self.cursor_row().cells[col];
+        let text: String = once(cell.c).chain(cell.marks()).collect();
+        text.width() == 2
+    }
+
+    /// Gives the last character two columns.
+    fn widen(&mut self) {
+        let Some(col) = self.last_col() else {
+            return;
+        };
+        let insert = self.modes.insert;
+        let row = self.cursor_row();
+        if row.cells[col].flags.contains(Flags::WIDE) {
+            return;
+        }
+        let cell = row.cells[col].clone();
+        if insert {
+            // It makes room for both columns again.
+            row.cells[col..].rotate_left(1);
+            let last = row.cells.len() - 1;
+            row.cells[last] = Cell::blank(cell.bg);
+        }
+        let cursor = self.cursor();
+        cursor.at.col = col;
+        cursor.pending_wrap = false;
+        self.place(cell, true);
     }
 
     fn put(&mut self, c: char, wide: bool) {
+        let pen = self.cursor().pen;
+        let mut cell = Cell::new(c, pen.fg, pen.bg, pen.flags);
+        if c == PLACEHOLDER && pen.underline != Color::Default {
+            cell.set_underline_color(pen.underline);
+        }
+        if let Some(link) = &self.link {
+            cell.set_link(Arc::clone(link));
+        }
+        self.place(cell, wide);
+        self.last_printed = Some(c);
+        self.may_join = true;
+    }
+
+    fn place(&mut self, mut cell: Cell, wide: bool) {
         let cols = self.size.cols();
         let width = if wide { 2 } else { 1 };
         let autowrap = self.modes.autowrap;
@@ -853,17 +1017,8 @@ impl State {
             insert_cells(row, at.col, width, pen.bg);
         }
         row.split_wide_at(at.col + width);
-        let flags = if wide {
-            pen.flags.with(Flags::WIDE)
-        } else {
-            pen.flags
-        };
-        let mut cell = Cell::new(c, pen.fg, pen.bg, flags);
-        if c == PLACEHOLDER && pen.underline != Color::Default {
-            cell.set_underline_color(pen.underline);
-        }
-        if let Some(link) = &link {
-            cell.set_link(Arc::clone(link));
+        if wide {
+            cell.flags.insert(Flags::WIDE);
         }
         row.cells[at.col] = cell;
         if wide {
@@ -882,7 +1037,6 @@ impl State {
             cursor.at.col = at.col + width;
             cursor.pending_wrap = false;
         }
-        self.last_printed = Some(c);
     }
 
     /// Continues the current logical line on the next row.
@@ -933,14 +1087,19 @@ impl State {
         }
         if region.start > 0 {
             self.graphics
-                .move_up(self.on_alternate, lines, count as u64);
+                .move_up(self.on_alternate, lines.clone(), count as u64);
+            if !self.on_alternate {
+                self.commands.shift(lines, -(count as i64));
+            }
         } else {
             if region.end < self.size.rows() {
                 self.graphics
                     .renumber(self.on_alternate, lines.end, count as u64);
+                if !self.on_alternate {
+                    self.commands.renumber(lines.end, count as u64);
+                }
             }
-            let first = self.screen().grid.first_line();
-            self.graphics.forget_before(self.on_alternate, first);
+            self.forget_old_lines();
         }
         if self.view_offset > 0 {
             // Keep showing the same text while new output arrives.
@@ -953,6 +1112,9 @@ impl State {
         let bg = self.cursor().pen.bg;
         let count = count.min(region.len());
         let lines = self.lines(region.clone());
+        if !self.on_alternate {
+            self.commands.shift(lines.clone(), count as i64);
+        }
         if region == (0..self.size.rows()) {
             self.graphics
                 .move_all_down(self.on_alternate, lines, count as u64);
@@ -1107,6 +1269,8 @@ impl State {
             replies,
             events,
             mut graphics,
+            commands,
+            command_runs,
             links,
             ..
         } = std::mem::replace(self, fresh);
@@ -1114,6 +1278,8 @@ impl State {
         self.replies = replies;
         graphics.clear();
         self.graphics = graphics;
+        self.commands = commands;
+        self.command_runs = command_runs;
         // The scrollback still has some of them.
         self.links = links;
         self.events = events;
@@ -1248,6 +1414,8 @@ impl State {
                 let private = csi.private.is_some();
                 let mode = p.get_or(0, 0);
                 let value = match self.mode(private, mode) {
+                    // Emoji of several characters are always one.
+                    _ if private && mode == 2027 => 3,
                     None => 0,
                     Some(true) => 1,
                     Some(false) => 2,
@@ -1294,7 +1462,10 @@ impl State {
         let count = count.min(region.len());
         let lines = self.lines(region.clone());
         self.graphics
-            .move_up(self.on_alternate, lines, count as u64);
+            .move_up(self.on_alternate, lines.clone(), count as u64);
+        if !self.on_alternate {
+            self.commands.shift(lines, -(count as i64));
+        }
         let cols = self.size.cols();
         let grid = &mut self.screen_mut().grid;
         for target in region.clone() {
@@ -1341,8 +1512,21 @@ impl State {
         self.cursor().pending_wrap = false;
     }
 
+    /// Call after lines left the history.
+    fn forget_old_lines(&mut self) {
+        let first = self.screen().grid.first_line();
+        self.graphics.forget_before(self.on_alternate, first);
+        if !self.on_alternate {
+            self.commands.forget_before(first);
+        }
+    }
+
     fn erase_rows(&mut self, rows: Range<usize>) {
         self.touch(rows.clone());
+        if !self.on_alternate {
+            let lines = self.lines(rows.clone());
+            self.commands.erase(lines);
+        }
         let bg = self.cursor().pen.bg;
         for row in rows {
             let row = self.screen_mut().grid.row_mut(row);
@@ -1369,8 +1553,7 @@ impl State {
             }
             3 => {
                 self.screen_mut().grid.clear_history();
-                let first = self.screen().grid.first_line();
-                self.graphics.forget_before(self.on_alternate, first);
+                self.forget_old_lines();
                 self.selection = None;
                 self.view_offset = 0;
             }
@@ -1552,6 +1735,7 @@ impl State {
                 let address = rest.split_once(';').map(|(_, address)| address);
                 self.link = address.and_then(|address| self.links.add(address));
             }
+            "133" if !self.on_alternate => self.command_mark(rest),
             // Reading the clipboard ("?") is deliberately unsupported.
             "52" => {
                 if let Some((target, data)) = rest.split_once(';')
@@ -1561,6 +1745,38 @@ impl State {
                         primary: target == "p",
                         data: data.to_owned(),
                     });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The shell says where the cursor is now: at a prompt or at the output of a command.
+    fn command_mark(&mut self, mark: &str) {
+        let cursor = self.screen().cursor.insertion();
+        let at = Place {
+            line: self.screen().grid.line_number(cursor.row),
+            col: cursor.col,
+        };
+        let mut fields = mark.split(';');
+        match fields.next() {
+            // The other kinds are for the right side and for further lines.
+            Some("A") if !fields.any(|field| matches!(field, "k=s" | "k=c" | "k=r")) => {
+                self.commands.prompt(at);
+            }
+            Some("C") => {
+                self.commands.output(at);
+                self.command_runs = true;
+                self.event(Event::CommandStarted);
+            }
+            Some("D") => {
+                self.commands.end(at);
+                let failed = fields
+                    .next()
+                    .is_some_and(|status| !matches!(status, "" | "0"));
+                // Some shells say it twice.
+                if std::mem::take(&mut self.command_runs) {
+                    self.event(Event::CommandEnded { failed });
                 }
             }
             _ => {}
@@ -1581,12 +1797,26 @@ impl State {
 
     /// Queues an event, replacing an older one of the same kind.
     fn event(&mut self, event: Event) {
-        let kind = |event: &Event| match event {
-            Event::Title(_) => 0,
-            Event::SetClipboard { primary: false, .. } => 1,
-            Event::SetClipboard { primary: true, .. } => 2,
+        let is_start = |event: &Event| matches!(event, Event::CommandStarted);
+        let is_end = |event: &Event| matches!(event, Event::CommandEnded { .. });
+        // At most the end of a command and then the start of another one. What starts and ends
+        // in between takes no time, and must not hide the end of one that did.
+        let started = self.events.iter().any(is_start);
+        if is_start(&event) || is_end(&event) {
+            self.events.retain(|old| !is_start(old));
+            if is_end(&event) && (started || self.events.iter().any(is_end)) {
+                return;
+            }
+        }
+        // Only the last one of the others matters.
+        let replaces = |old: &Event| match (old, &event) {
+            (Event::SetClipboard { primary: old, .. }, Event::SetClipboard { primary, .. }) => {
+                old == primary
+            }
+            (Event::Title(_), Event::Title(_)) => true,
+            _ => false,
         };
-        self.events.retain(|old| kind(old) != kind(&event));
+        self.events.retain(|old| !replaces(old));
         self.events.push(event);
     }
 }

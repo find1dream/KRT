@@ -122,11 +122,25 @@ A banner greets you for a second when KRT starts a shell; any key skips it.
 | Ctrl+Shift+F | Search; Enter and Up go to older matches, Down to newer ones, Esc ends it |
 | Ctrl+Shift+Space | Select with the keys of vim: move with `h j k l w b e 0 $ gg G`, select with `v`, `V` or Ctrl+V, copy with `y`, search with `/` and `n`; Esc ends it. The upper right corner shows the mode |
 | Ctrl+Shift+O | Put a letter on every address, path and commit in view: typing it opens the address or copies the rest. Some have two letters, Esc cancels, and an address that the text does not show needs Enter. While selecting, `F` does the same and `f` always copies |
+| Ctrl+Shift+Up, Ctrl+Shift+Down | Go to the previous or the next prompt [*](#commands) |
+| Ctrl+Shift+Y | Copy the output of the last command [*](#commands) |
+| Ctrl+Shift+N | Another window in the same directory |
 | Ctrl+click | Open an address (Ctrl+Shift+click while a program uses the mouse) |
 | Double click, triple click | Select a word, a line |
 | Shift+mouse | Select text while a program uses the mouse |
 
 The keys can be changed, see `[keys]` in the example configuration.
+
+### Commands
+
+KRT can find prompts, copy the output of a command, and notify you when a long one ends while
+you look at another window. That is off by default: `notify_after = 10` announces those that took
+10 seconds or more, with `notify-send`. The shell has to tell where commands begin. fish 4 does; for zsh add this to the end of
+`~/.zshrc`, and for bash 5.1 or later the same with `bash` to `~/.bashrc`:
+
+```sh
+[[ $TERM_PROGRAM == KRT ]] && eval "$(krt --integration zsh)"
+```
 
 ## Configure
 
@@ -159,13 +173,25 @@ scanlines = 0.2
 from your file. The picture opens with the window and collapses when it closes, unless you set
 `animation = false`.
 
-To save power, set `power_saving = true` at the top of the file, or `"battery"` to do so only
-while a laptop runs on its battery. It turns off persistence, glow, noise and flicker and draws at most 30 pictures per second while
-there is output. Without it, the fading text is drawn 30 times per second for about a third of
+KRT saves power while a laptop runs on its battery. `power_saving = true` at the top of the file
+does so always, and `false` never. Persistence, glow, noise, flicker and the hum are off then, and
+at most 30 pictures per second are drawn while there is output. Without it, the fading text is drawn 30 times per second for about a third of
 a second after each change; then nothing is drawn until something changes again.
 
 The same file sets the shell, font, window size, scrollback and banner. Except for the font, these
 apply to new windows.
+
+### Sound
+
+Off unless you want it: the tube being switched on, every key, and the hum of the mains while
+the window has the focus. Needs `pw-cat` (PipeWire), `pacat` or `aplay`.
+
+```toml
+[sound]
+start = 0.5
+keys = 0.5
+hum = 0.2
+```
 
 ### Transparency
 
@@ -189,9 +215,7 @@ window-rule {
 ## Limits
 
 KRT is young: version 0.2.0. It has no tabs or splits (use tmux), ligatures, sixel
-images or blinking text, and emoji made of several characters, such as flags, are shown as their
-parts. Windows and macOS are not
-supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.
+images or blinking text. Windows and macOS are not supported. [`DECISIONS.md`](docs/DECISIONS.md) lists the smaller trade-offs.
 
 Set `KRT_LOG=krt=debug` for diagnostics. Logs never contain terminal contents.
 

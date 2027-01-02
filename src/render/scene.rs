@@ -1,12 +1,13 @@
 //! Turns a terminal into rectangles and glyphs.
 
+use std::iter::once;
 use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use unicode_normalization::char::compose;
 use unicode_width::UnicodeWidthChar;
 
-use super::atlas::Glyphs;
+use super::atlas::{Glyphs, Placed, Sequence};
 use super::text::linear;
 use crate::font::GlyphKey;
 use crate::geometry::Layout;
@@ -325,6 +326,17 @@ fn pictures<'a>(terminal: &'a Terminal, layout: &Layout) -> Vec<ScenePicture<'a>
     pictures.into_iter().map(to_scene).collect()
 }
 
+fn is_flag_letter(c: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
+}
+
+/// Whether a character changes an emoji before it, or joins it to the next one.
+fn is_part_of_emoji(c: char) -> bool {
+    matches!(c, '\u{200d}' | '\u{fe0f}' | '\u{e0020}'..='\u{e007f}')
+        || c.width() == Some(2)
+        || is_flag_letter(c)
+}
+
 /// Whether text in one colour can be read on the other one.
 fn differ(a: [u8; 3], b: [u8; 3]) -> bool {
     let mut channels = a.into_iter().zip(b);
@@ -527,6 +539,7 @@ impl Builder<'_> {
             bold: cell.flags.contains(Flags::BOLD),
             italic: cell.flags.contains(Flags::ITALIC),
             wide,
+            sequence: 0,
         };
         // Programs may send a base character and its mark separately where a combined
         // character exists, e.g. kana in file names from macOS.
@@ -537,11 +550,32 @@ impl Builder<'_> {
                 _ => separate.push(mark),
             }
         }
-        if key.c != ' ' {
-            self.glyph(x, y, key, paint.fg);
-        }
-        for c in separate {
-            self.glyph(x, y, GlyphKey { c, ..key }, paint.fg);
+        let text = || {
+            once(key.c)
+                .chain(separate.iter().copied())
+                .collect::<String>()
+        };
+        let emoji = match separate.iter().any(|mark| is_part_of_emoji(*mark)) && wide {
+            true => self.glyphs.sequence(&text()),
+            false => Sequence::Missing,
+        };
+        match emoji {
+            Sequence::Placed(placed) => self.placed(x, y, placed, paint.fg),
+            Sequence::Pending => {}
+            Sequence::Missing => {
+                // The letters of an unknown flag are next to each other.
+                key.wide &= !separate.iter().copied().any(is_flag_letter);
+                if key.c != ' ' {
+                    self.glyph(x, y, key, paint.fg);
+                }
+                for c in separate {
+                    if is_flag_letter(c) {
+                        self.glyph(x + self.layout.cell.0, y, GlyphKey { c, ..key }, paint.fg);
+                    } else if !is_part_of_emoji(c) {
+                        self.glyph(x, y, GlyphKey { c, ..key }, paint.fg);
+                    }
+                }
+            }
         }
 
         let metrics = self.glyphs.metrics();
@@ -557,21 +591,25 @@ impl Builder<'_> {
 
     fn glyph(&mut self, x: u32, y: u32, key: GlyphKey, color: [u8; 3]) {
         if let Some(placed) = self.glyphs.get(key) {
-            self.marks.push(Quad {
-                position: [
-                    (x as i32 + placed.left) as f32,
-                    (y as i32 + placed.top) as f32,
-                ],
-                size: [placed.width as f32, placed.height as f32],
-                atlas: [placed.x as f32, placed.y as f32],
-                color,
-                solid: match (placed.colored, self.theme.only_color()) {
-                    (false, _) => GLYPH,
-                    (true, None) => COLORED,
-                    (true, Some(_)) => SHADED,
-                },
-            });
+            self.placed(x, y, placed, color);
         }
+    }
+
+    fn placed(&mut self, x: u32, y: u32, placed: Placed, color: [u8; 3]) {
+        self.marks.push(Quad {
+            position: [
+                (x as i32 + placed.left) as f32,
+                (y as i32 + placed.top) as f32,
+            ],
+            size: [placed.width as f32, placed.height as f32],
+            atlas: [placed.x as f32, placed.y as f32],
+            color,
+            solid: match (placed.colored, self.theme.only_color()) {
+                (false, _) => GLYPH,
+                (true, None) => COLORED,
+                (true, Some(_)) => SHADED,
+            },
+        });
     }
 
     /// Cell background; extends the previous one where possible.
@@ -609,6 +647,7 @@ impl Builder<'_> {
                 bold: true,
                 italic: false,
                 wide: false,
+                sequence: 0,
             };
             let color = if index < key.pressed { light } else { hot };
             let x = x + index as u32 * cell_w;

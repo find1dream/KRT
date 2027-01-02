@@ -73,6 +73,11 @@ pub enum Shortcut {
     Select,
     /// Choose something in the view by its label.
     Labels,
+    PreviousPrompt,
+    NextPrompt,
+    /// Copy what the last command has written.
+    CopyOutput,
+    NewWindow,
 }
 
 impl Shortcut {
@@ -80,7 +85,12 @@ impl Shortcut {
     pub fn scrolls(self) -> bool {
         matches!(
             self,
-            Self::PageUp | Self::PageDown | Self::Top | Self::Bottom
+            Self::PageUp
+                | Self::PageDown
+                | Self::Top
+                | Self::Bottom
+                | Self::PreviousPrompt
+                | Self::NextPrompt
         )
     }
 }
@@ -111,12 +121,16 @@ pub fn shortcut(key: Key<'_>, mods: Modifiers, alternate: bool) -> Option<Shortc
             "F" | "f" if shift => Some(Shortcut::Search),
             " " if shift => Some(Shortcut::Select),
             "O" | "o" if shift => Some(Shortcut::Labels),
+            "Y" | "y" if shift => Some(Shortcut::CopyOutput),
+            "N" | "n" if shift => Some(Shortcut::NewWindow),
             "+" | "=" => Some(Shortcut::ZoomIn),
             "-" if !shift => Some(Shortcut::ZoomOut),
             "0" => Some(Shortcut::ZoomReset),
             _ => None,
         },
         Key::Special(Special::Insert) if shift && !ctrl => Some(Shortcut::Paste),
+        Key::Special(Special::Up) if shift && ctrl && !alternate => Some(Shortcut::PreviousPrompt),
+        Key::Special(Special::Down) if shift && ctrl && !alternate => Some(Shortcut::NextPrompt),
         Key::Special(key) if shift && !ctrl && !alternate => match key {
             Special::PageUp => Some(Shortcut::PageUp),
             Special::PageDown => Some(Shortcut::PageDown),
@@ -310,6 +324,14 @@ mod tests {
         assert_eq!(text(" ", CTRL), None);
         assert_eq!(text("O", CTRL_SHIFT), Some(Shortcut::Labels));
         assert_eq!(text("o", CTRL), None);
+        assert_eq!(text("Y", CTRL_SHIFT), Some(Shortcut::CopyOutput));
+        assert_eq!(text("y", CTRL), None);
+        assert_eq!(text("N", CTRL_SHIFT), Some(Shortcut::NewWindow));
+        assert_eq!(text("n", CTRL), None);
+        let up = |mods, alternate| shortcut(Key::Special(Special::Up), mods, alternate);
+        assert_eq!(up(CTRL_SHIFT, false), Some(Shortcut::PreviousPrompt));
+        assert_eq!(up(CTRL_SHIFT, true), None);
+        assert_eq!(up(SHIFT, false), None);
         assert_eq!(text("+", CTRL_SHIFT), Some(Shortcut::ZoomIn));
         assert_eq!(text("_", CTRL_SHIFT), None);
         assert_eq!(text("0", NONE), None);

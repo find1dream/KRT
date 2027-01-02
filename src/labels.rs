@@ -317,7 +317,7 @@ fn is_plain(cells: &[&Cell], next: Option<&&Cell>, address: &str) -> bool {
             && cell.marks().next().is_none()
     };
     clear
-        && next.is_none_or(|cell| ends_clearly(cell.c))
+        && next.is_none_or(|cell| ends_clearly(cell.c) && cell.marks().next().is_none())
         && cells.iter().all(same)
         && cells.iter().map(|cell| cell.c).eq(address.chars())
 }
@@ -325,12 +325,14 @@ fn is_plain(cells: &[&Cell], next: Option<&&Cell>, address: &str) -> bool {
 /// Whether an address visibly ends before a character. Some look like a dot or a slash, as if it
 /// went on.
 fn ends_clearly(c: char) -> bool {
-    let chinese_or_japanese = ('\u{3000}'..='\u{9fff}').contains(&c);
-    let like_signs = "・ノ丶〳〵".contains(c);
+    let is_letter =
+        matches!(c, '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' | '\u{4e00}'..='\u{9fff}');
+    let like_a_sign = "ノ一丨丶丿乀乁亅〇".contains(c);
     c.is_ascii()
-        || (chinese_or_japanese && !like_signs)
-        || ("，：；！？（）“”‘’…".contains(c))
-        || ('\u{2500}'..='\u{259f}').contains(&c)
+        || (is_letter && !like_a_sign)
+        || "，、：；！？（）“”‘’…「」『』【】《》〈〉〔〕\u{3000}".contains(c)
+        // Edges of boxes and of the parts of a window in tmux.
+        || "│┃║█▌▐".contains(c)
 }
 
 fn ends_word(c: char) -> bool {
@@ -389,6 +391,27 @@ mod tests {
 
     use super::*;
     use crate::term::{ReportedColors, Size};
+
+    #[test]
+    fn what_looks_like_a_sign_does_not_end_an_address() {
+        for c in "・ノ丶〳〵╱丿㇓ㆍ。〇╲㇒㇀㇔▖▗▁─㇏ヽ一".chars() {
+            assert!(!ends_clearly(c), "{c}");
+        }
+        for c in " ，、」中かカ漢│█".chars() {
+            assert!(ends_clearly(c), "{c}");
+        }
+        let cells = |text: &str| {
+            text.chars()
+                .map(|c| Cell::new(c, Color::Default, Color::Default, Flags::default()))
+                .collect::<Vec<_>>()
+        };
+        let address = cells("https://a.example");
+        let address: Vec<&Cell> = address.iter().collect();
+        let mut next = Cell::blank(Color::Default);
+        assert!(is_plain(&address, Some(&&next), "https://a.example"));
+        next.add_mark('\u{323}');
+        assert!(!is_plain(&address, Some(&&next), "https://a.example"));
+    }
 
     fn terminal(text: &str) -> Terminal {
         let colors = ReportedColors {

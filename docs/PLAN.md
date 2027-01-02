@@ -230,8 +230,18 @@ Agreed with the user on 2027-01-02. Selecting comes first, as it was asked for i
 - [x] 25. **Shortcuts of your own** in the configuration.
 - [x] 26. **Labels** for addresses, paths and commits in the view, as in Vimium: `f` copies,
   `F` opens addresses and copies the rest, and so does Ctrl+Shift+O without the mode.
-- [ ] 27. **Emoji made of several characters** as one, with the width programs expect.
-- [ ] 28. **Sound**: switching on, a hum and keys, made by the program, off by default.
+- [x] 27. **Emoji made of several characters** as one, with the width programs expect.
+- [x] 28. **Sound**: switching on, a hum and keys, made by the program, off by default.
 - [ ] 29. **A manual.** One page per topic for people who use KRT: first steps, selecting and
   searching, images, looks, every setting, shortcuts, problems. English, Chinese and Japanese;
   Markdown in the repository that GitHub Pages shows as a site. The README becomes shorter.
+- [x] 30. **Commands.** Shells say where prompts and output begin (OSC 133). Shortcuts go to the
+  previous and the next prompt and copy the output of the last command. Marks follow their text
+  when the window gets another size and are forgotten with it. Snippets for zsh and bash are
+  included; fish does it by itself. Without marks nothing changes.
+- [x] 31. **Long commands tell when they end.** A desktop notification if a command took longer than
+  a time that can be set and the window does not have the focus. It names the duration and whether
+  the command failed, never the command or anything else that programs wrote.
+- [x] 32. **New window in the same directory.** A shortcut starts another KRT in
+  the directory of the program in the foreground, which the system knows. The shell does not
+  have to help, and output cannot pretend anything.
